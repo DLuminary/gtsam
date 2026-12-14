@@ -48,7 +48,7 @@ def main() -> int:
         # Short tracebacks do not print each frame's arguments, so a failed
         # unpickle cannot crash the report by printing a half-built object.
         return pytest.main([
-            "-v", "--tb=short", "--import-mode=importlib", *test_directories,
+            "-v", "-x", "--tb=short", "--import-mode=importlib", *test_directories,
         ])
 
 
