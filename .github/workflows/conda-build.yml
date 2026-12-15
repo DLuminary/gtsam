@@ -31,16 +31,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux-64
-            runs-on: ubuntu-latest
-          - platform: linux-aarch64
-            runs-on: ubuntu-24.04-arm
-          - platform: osx-64
-            runs-on: macos-15-intel
+          # DEBUG ONLY: just the failing platform.
           - platform: osx-arm64
             runs-on: macos-15
-          - platform: win-64
-            runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -101,18 +94,23 @@ jobs:
           pixi run -e test "$cache" --zero-stats
 
       - name: Build GTSAM and the unit tests
+        if: false  # DEBUG ONLY
         run: pixi run -e test build-tests
 
       - name: Run the C++ tests
+        if: false  # DEBUG ONLY
         run: pixi run -e test test
 
       - name: Build the Python wrappers
+        if: false  # DEBUG ONLY
         run: pixi run -e test build-python
 
       - name: Run the Python tests
+        if: false  # DEBUG ONLY
         run: pixi run -e test python-test
 
       - name: Run the unstable Python tests
+        if: false  # DEBUG ONLY
         run: pixi run -e test python-test-unstable
 
       # Reports the real hit rate, so a cache that has silently stopped working
@@ -171,6 +169,28 @@ jobs:
       - name: Build the conda package
         id: package
         run: pixi build --path pixi.toml --output-dir dist
+
+      # DEBUG ONLY: narrow down the osx-arm64 serialization failure.
+      - name: Diagnose serialization
+        continue-on-error: true
+        shell: bash
+        run: |
+          # shellcheck disable=SC2016
+          pixi exec \
+            --spec dist/gtsam-*.conda \
+            --spec cmake \
+            --spec ninja \
+            --spec cxx-compiler \
+            --spec eigen \
+            --spec libboost-devel \
+            --spec tbb-devel \
+            -- bash -c '
+              set -x
+              python -I .github/debug-conda-arm64/probe_python.py
+              cmake -G Ninja -S .github/debug-conda-arm64 -B build-probe \
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+              cmake --build build-probe && ./build-probe/probe_cpp
+            '
 
       # Test the actual package in its own environment. The development build
       # above can have different dependencies, compilers and compiler flags.
