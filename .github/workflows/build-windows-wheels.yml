@@ -1,0 +1,405 @@
+# Builds GTSAM Python wheels for Windows x64 (MSVC), which upstream's
+# build-cibw.yml does not produce.
+#
+# Put this file in your fork at .github/workflows/build-windows-wheels.yml
+# on the default branch (develop). It checks out *upstream* borglab/gtsam by
+# default, so the nightly follows upstream develop without you syncing the fork.
+#
+# Outputs:
+#   - an Actions artifact per Python version (all runs)
+#   - a rolling "windows-nightly" pre-release with the wheels (scheduled runs,
+#     or manual runs with "publish_release" ticked)
+
+name: Build Windows Wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      python_versions:
+        description: Comma-separated Python versions, e.g. "3.12" or "3.11,3.12,3.13"
+        default: "3.12"
+        type: string
+      gtsam_repo:
+        description: Repository to build
+        default: borglab/gtsam
+        type: string
+      gtsam_ref:
+        description: Branch, tag or full 40-char commit SHA to build
+        default: develop
+        type: string
+      package_name:
+        description: gtsam-develop (version 4.3aX.devTIMESTAMP) or gtsam (plain version)
+        default: gtsam-develop
+        type: choice
+        options: [gtsam-develop, gtsam]
+      build_unstable:
+        description: Also build gtsam_unstable (as the official wheels do)
+        default: true
+        type: boolean
+      with_tbb:
+        description: Build with oneTBB (official Linux/macOS wheels are built WITHOUT it)
+        default: true
+        type: boolean
+      stubgen_version:
+        description: pybind11-stubgen version for the .pyi type hints ("latest" or e.g. "2.5.5")
+        default: latest
+        type: string
+      run_tests:
+        description: Run GTSAM's Python unit tests against the installed wheel
+        default: true
+        type: boolean
+      publish_release:
+        description: Also upload to the rolling "windows-nightly" release
+        default: false
+        type: boolean
+      keep_per_python:
+        description: Wheels to keep per Python version in the release (older ones are deleted)
+        default: "7"
+        type: string
+  schedule:
+    - cron: "17 4 * * *" # daily, 04:17 UTC
+
+concurrency:
+  group: windows-wheels-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: windows-nightly
+  # Defaults used by scheduled runs (no inputs there).
+  DEFAULT_PYTHON_VERSIONS: "3.12"
+  DEFAULT_WITH_TBB: "ON"
+  DEFAULT_KEEP_PER_PYTHON: "7"
+  # oneTBB binary release used when TBB is on (github.com/uxlfoundation/oneTBB/releases).
+  TBB_VERSION: "2023.2.0"
+  # How long per-run artifacts live (1-90 days for public repos). Releases are pruned separately.
+  ARTIFACT_RETENTION_DAYS: "14"
+
+jobs:
+  setup:
+    name: Resolve commit and matrix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.cfg.outputs.matrix }}
+      sha: ${{ steps.cfg.outputs.sha }}
+      repo: ${{ steps.cfg.outputs.repo }}
+      timestamp: ${{ steps.cfg.outputs.timestamp }}
+      skip: ${{ steps.cfg.outputs.skip }}
+    steps:
+      - id: cfg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_VERSIONS: ${{ inputs.python_versions }}
+          IN_REPO: ${{ inputs.gtsam_repo }}
+          IN_REF: ${{ inputs.gtsam_ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          versions="${IN_VERSIONS:-$DEFAULT_PYTHON_VERSIONS}"
+          repo="${IN_REPO:-borglab/gtsam}"
+          ref="${IN_REF:-develop}"
+
+          # Pin one commit so every matrix job builds the same source.
+          if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="$ref"
+          else
+            sha=$(git ls-remote "https://github.com/${repo}.git" "refs/heads/${ref}" "refs/tags/${ref}" | head -n1 | cut -f1)
+          fi
+          if [ -z "$sha" ]; then echo "Could not resolve ${repo}@${ref}"; exit 1; fi
+
+          matrix=$(python3 -c "import json,sys; v=[x.strip() for x in sys.argv[1].split(',') if x.strip()]; print(json.dumps({'python': v}))" "$versions")
+
+          # Scheduled runs: skip if the last nightly release was already built from this commit.
+          skip=false
+          if [ "$EVENT" = "schedule" ]; then
+            body=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)
+            if [[ "$body" == *"$sha"* ]]; then skip=true; fi
+          fi
+
+          {
+            echo "matrix=$matrix"
+            echo "sha=$sha"
+            echo "repo=$repo"
+            echo "timestamp=$(date -u +'%Y%m%d%H%M')"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building ${repo}@${sha} for Python: ${versions} (skip=${skip})"
+
+  build:
+    name: Windows x64 / Python ${{ matrix.python }}
+    needs: setup
+    if: needs.setup.outputs.skip != 'true'
+    runs-on: windows-2022
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY_VER: ${{ matrix.python }}
+      UNSTABLE: ${{ (github.event_name == 'schedule' || inputs.build_unstable) && 'ON' || 'OFF' }}
+      # Empty on scheduled runs -> DEFAULT_WITH_TBB is applied in the first step.
+      WITH_TBB: ${{ github.event_name != 'schedule' && (inputs.with_tbb && 'ON' || 'OFF') || '' }}
+      STUBGEN_VERSION: ${{ inputs.stubgen_version || 'latest' }}
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_BASEDIRS: ${{ github.workspace }}
+
+    steps:
+      - name: Resolve defaults
+        run: echo "WITH_TBB=${WITH_TBB:-$DEFAULT_WITH_TBB}" >> "$GITHUB_ENV"
+
+      - name: Checkout GTSAM
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.setup.outputs.repo }}
+          ref: ${{ needs.setup.outputs.sha }}
+
+      # Same as upstream's CMakeLists.txt convention: DEVELOP + TIMESTAMP => gtsam-develop X.YaZ.devTIMESTAMP
+      - name: Set version flags
+        if: github.event_name == 'schedule' || inputs.package_name == 'gtsam-develop'
+        run: |
+          echo "DEVELOP=1" >> "$GITHUB_ENV"
+          echo "TIMESTAMP=${{ needs.setup.outputs.timestamp }}" >> "$GITHUB_ENV"
+
+      # Toolset pinned like upstream's build-python.yml. If the runner image
+      # drops 14.40, delete the toolset line.
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.40
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+
+      # Prebuilt static Boost for MSVC, located the same way upstream's Windows CI does.
+      - name: Install Boost
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install boost-msvc-14.2 --yes --no-progress
+          $boostRoot = $null
+          foreach ($pattern in @("C:\local\boost_*", "C:\ProgramData\chocolatey\lib\boost-msvc-14.2\tools\boost_*")) {
+            $m = Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($m) { $boostRoot = $m.FullName; break }
+          }
+          if (-not $boostRoot) { throw "Boost root not found after choco install." }
+          $libDir = Join-Path $boostRoot "lib64-msvc-14.2"
+          if (-not (Test-Path $libDir)) {
+            $libDir = (Get-ChildItem -Path $boostRoot -Filter "lib64-msvc-*" -Directory | Select-Object -First 1).FullName
+          }
+          if (-not $libDir) { throw "Boost x64 MSVC lib dir not found under $boostRoot." }
+          "BOOST_ROOT=$($boostRoot -replace '\\','/')"     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BOOST_INCLUDEDIR=$($boostRoot -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BOOST_LIBRARYDIR=$($libDir -replace '\\','/')"  | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "BOOST_ROOT=$boostRoot  BOOST_LIBRARYDIR=$libDir"
+
+      # Official oneTBB Windows binaries. Its TBBConfig.cmake defines TBB::tbb / TBB::tbbmalloc
+      # as shared imported targets, so GTSAM's CMake copies tbb12.dll + tbbmalloc.dll next to
+      # gtsam.pyd (and gtsam_unstable.pyd) and they end up in the wheel.
+      - name: Install oneTBB
+        if: env.WITH_TBB == 'ON'
+        run: |
+          url="https://github.com/uxlfoundation/oneTBB/releases/download/v${TBB_VERSION}/oneapi-tbb-${TBB_VERSION}-win.zip"
+          curl -fsSL -o "$RUNNER_TEMP/tbb.zip" "$url"
+          7z x -y -o"$RUNNER_TEMP" "$RUNNER_TEMP/tbb.zip" > /dev/null
+          TBB_ROOT=$(cygpath -m "$RUNNER_TEMP/oneapi-tbb-${TBB_VERSION}")
+          test -f "$TBB_ROOT/lib/cmake/tbb/TBBConfig.cmake"
+          echo "TBB_DIR=$TBB_ROOT/lib/cmake/tbb" >> "$GITHUB_ENV"
+          echo "Using oneTBB ${TBB_VERSION} at $TBB_ROOT"
+
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.17.0"
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r python/dev_requirements.txt
+          python -m pip install build delvewheel
+          # dev_requirements only sets a minimum; make the stub generator version explicit.
+          if [ "$STUBGEN_VERSION" = "latest" ]; then
+            python -m pip install --upgrade pybind11-stubgen
+          else
+            python -m pip install "pybind11-stubgen==$STUBGEN_VERSION"
+          fi
+          echo "pybind11-stubgen $(python -m pip show pybind11-stubgen | sed -n 's/^Version: //p')"
+
+      - name: Configure
+        run: |
+          PYEXE=$(python -c "import sys; print(sys.executable.replace('\\\\', '/'))")
+          echo "Python: $PYEXE"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGTSAM_BUILD_WITH_WERROR=OFF \
+            -DGTSAM_BUILD_TESTS=OFF \
+            -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF \
+            -DGTSAM_SLOW_BUT_CORRECT_BETWEENFACTOR=ON \
+            -DGTSAM_BUILD_UNSTABLE=$UNSTABLE \
+            -DGTSAM_UNSTABLE_BUILD_PYTHON=$UNSTABLE \
+            -DGTSAM_USE_QUATERNIONS=OFF \
+            -DGTSAM_WITH_TBB=$WITH_TBB \
+            ${TBB_DIR:+-DTBB_DIR="$TBB_DIR"} \
+            -DGTSAM_BUILD_WITH_MARCH_NATIVE=OFF \
+            -DGTSAM_BUILD_WITH_PRECOMPILED_HEADERS=OFF \
+            -DGTSAM_BUILD_PYTHON=ON \
+            -DGTSAM_PYTHON_VERSION=$PY_VER \
+            -DPYTHON_EXECUTABLE:FILEPATH="$PYEXE" \
+            -DPython3_EXECUTABLE:FILEPATH="$PYEXE" \
+            -DGTSAM_ALLOW_DEPRECATED_SINCE_V43=OFF \
+            -DBOOST_ROOT="$BOOST_ROOT" \
+            -DBOOST_INCLUDEDIR="$BOOST_INCLUDEDIR" \
+            -DBOOST_LIBRARYDIR="$BOOST_LIBRARYDIR" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          # GTSAM silently falls back to no-TBB if find_package(TBB) fails; make that an error.
+          if [ "$WITH_TBB" = "ON" ]; then
+            grep -q "^#define GTSAM_USE_TBB" build/gtsam/config.h || { echo "::error::TBB requested but not found by CMake"; exit 1; }
+            echo "TBB: enabled"
+          fi
+
+      # The wrapper TUs are memory hungry; 3 jobs is what upstream uses on Windows runners.
+      - name: Build wrapper and stubs
+        run: |
+          targets=(gtsam_py python-stubs)
+          if [ "$UNSTABLE" = "ON" ]; then targets+=(gtsam_unstable_py python-unstable-stubs); fi
+          cmake --build build --parallel 3 --target "${targets[@]}"
+          echo "--- package contents ---"
+          ls -la build/python/gtsam/*.pyd build/python/gtsam/*.dll
+          if [ "$WITH_TBB" = "ON" ]; then ls build/python/gtsam/tbb12.dll build/python/gtsam/tbbmalloc.dll; fi
+          if [ "$UNSTABLE" = "ON" ]; then ls -la build/python/gtsam_unstable/*.pyd build/python/gtsam_unstable/*.dll; fi
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
+      # CMake already copies gtsam.dll (and gtsam_unstable.dll) next to the .pyd files.
+      # delvewheel then vendors the remaining non-system runtime (msvcp140.dll etc.),
+      # so the wheel also works on PCs without the VC++ redistributable.
+      - name: Build wheel
+        run: |
+          python -m build --wheel --outdir dist-raw build/python
+          mkdir -p wheelhouse
+          if ! delvewheel repair --ignore-existing -w wheelhouse dist-raw/*.whl; then
+            echo "::warning::delvewheel repair failed; uploading the unrepaired wheel (needs the VC++ 2015-2022 redistributable on the target PC)."
+            cp dist-raw/*.whl wheelhouse/
+          fi
+          ls -la wheelhouse
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: gtsam-wheel-win_amd64-py${{ matrix.python }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      - name: Smoke test in a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          VPY="$RUNNER_TEMP/venv/Scripts/python.exe"
+          "$VPY" -m pip install --upgrade pip
+          "$VPY" -m pip install wheelhouse/*.whl
+          cd "$RUNNER_TEMP"
+          "$VPY" - <<'EOF'
+          import os, numpy as np, gtsam
+          print("gtsam from", gtsam.__file__)
+          noise = gtsam.noiseModel.Diagonal.Sigmas(np.array([0.3, 0.3, 0.1]))
+          graph = gtsam.NonlinearFactorGraph()
+          graph.add(gtsam.PriorFactorPose2(1, gtsam.Pose2(0, 0, 0), noise))
+          graph.add(gtsam.BetweenFactorPose2(1, 2, gtsam.Pose2(2, 0, 0), noise))
+          initial = gtsam.Values()
+          initial.insert(1, gtsam.Pose2(0.5, 0.0, 0.2))
+          initial.insert(2, gtsam.Pose2(2.3, 0.1, -0.2))
+          result = gtsam.LevenbergMarquardtOptimizer(graph, initial).optimize()
+          print("x2 =", result.atPose2(2))
+          if os.environ.get("UNSTABLE") == "ON":
+              import gtsam_unstable
+              print("gtsam_unstable OK")
+          EOF
+
+      - name: GTSAM Python unit tests
+        if: github.event_name == 'schedule' || inputs.run_tests
+        continue-on-error: true
+        run: |
+          VPY="$RUNNER_TEMP/venv/Scripts/python.exe"
+          cd python/gtsam/tests && "$VPY" -m unittest discover -v
+          if [ "$UNSTABLE" = "ON" ]; then cd ../../gtsam_unstable/tests && "$VPY" -m unittest discover -v; fi
+
+  release:
+    name: Publish rolling release
+    needs: [setup, build]
+    if: >-
+      !cancelled() && needs.setup.outputs.skip != 'true' && needs.build.result != 'skipped' &&
+      (github.event_name == 'schedule' || inputs.publish_release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          pattern: gtsam-wheel-*
+          merge-multiple: true
+
+      # One release ("windows-nightly") that accumulates wheels; after each upload only the
+      # newest KEEP wheels per Python version are kept, older ones are deleted.
+      - name: Upload to windows-nightly release and prune old wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC: ${{ needs.setup.outputs.repo }}@${{ needs.setup.outputs.sha }}
+          KEEP: ${{ inputs.keep_per_python }}
+        run: |
+          set -euo pipefail
+          KEEP="${KEEP:-$DEFAULT_KEEP_PER_PYTHON}"
+          ls -la dist
+          shopt -s nullglob; files=(dist/*.whl)
+          if [ ${#files[@]} -eq 0 ]; then echo "No wheels built; leaving the release alone."; exit 1; fi
+
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "GTSAM Windows wheels (nightly)" --notes "Created by ${GITHUB_WORKFLOW}"
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+          # Prune: group assets by Python tag (cp312, ...) and keep the newest $KEEP of each.
+          rel_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .id)
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$rel_id/assets?per_page=100" \
+            --jq '.[] | [.id, .name, .created_at] | @tsv' > assets.tsv
+          python3 - "$KEEP" > delete_ids.txt <<'EOF'
+          import re, sys, collections
+          keep = int(sys.argv[1])
+          groups = collections.defaultdict(list)
+          for line in open("assets.tsv"):
+              aid, name, created = line.rstrip("\n").split("\t")
+              m = re.search(r"-(cp\d+t?)-", name)
+              groups[m.group(1) if m else "other"].append((created, aid, name))
+          for tag, items in groups.items():
+              items.sort(reverse=True)
+              for created, aid, name in items[keep:]:
+                  print(aid)
+                  print(f"pruning {name} ({created})", file=sys.stderr)
+          EOF
+          while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+          done < delete_ids.txt
+
+          # The commit SHA in the notes is also what lets scheduled runs skip unchanged upstream.
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes "$(cat <<EOF
+          Latest build: ${SRC}
+          Built $(date -u '+%Y-%m-%d %H:%M UTC') by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          Keeps the newest ${KEEP} wheels per Python version.
+
+          Install the newest one for your Python:
+              pip install --pre gtsam-develop --find-links ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/expanded_assets/${RELEASE_TAG}
+          EOF
+          )"
