@@ -40,14 +40,15 @@ on:
         description: Build with oneTBB (official Linux/macOS wheels are built WITHOUT it)
         default: true
         type: boolean
+      cpu_arch:
+        description: "CPU instructions: AVX2 (most PCs since ~2013-2015, faster Eigen), SSE2 (runs anywhere, like default MSVC), AVX512 (only CPUs that have it)"
+        default: AVX2
+        type: choice
+        options: [AVX2, SSE2, AVX512]
       stubgen_version:
         description: pybind11-stubgen version for the .pyi type hints ("latest" or e.g. "2.5.5")
         default: latest
         type: string
-      run_tests:
-        description: Run GTSAM's Python unit tests against the installed wheel
-        default: true
-        type: boolean
       publish_release:
         description: Also upload to the rolling "windows-nightly" release
         default: false
@@ -57,7 +58,7 @@ on:
         default: "7"
         type: string
   schedule:
-    - cron: "17 4 * * *" # daily, 04:17 UTC
+    - cron: "37 13 * * *" # daily, 13:37 UTC avoids the busy early-UTC hours
 
 concurrency:
   group: windows-wheels-${{ github.ref }}
@@ -68,6 +69,7 @@ env:
   # Defaults used by scheduled runs (no inputs there).
   DEFAULT_PYTHON_VERSIONS: "3.12"
   DEFAULT_WITH_TBB: "ON"
+  DEFAULT_CPU_ARCH: "AVX2"
   DEFAULT_KEEP_PER_PYTHON: "7"
   # oneTBB binary release used when TBB is on (github.com/uxlfoundation/oneTBB/releases).
   TBB_VERSION: "2023.2.0"
@@ -146,12 +148,15 @@ jobs:
       # Empty on scheduled runs -> DEFAULT_WITH_TBB is applied in the first step.
       WITH_TBB: ${{ github.event_name != 'schedule' && (inputs.with_tbb && 'ON' || 'OFF') || '' }}
       STUBGEN_VERSION: ${{ inputs.stubgen_version || 'latest' }}
+      CPU_ARCH: ${{ inputs.cpu_arch }}
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_BASEDIRS: ${{ github.workspace }}
 
     steps:
       - name: Resolve defaults
-        run: echo "WITH_TBB=${WITH_TBB:-$DEFAULT_WITH_TBB}" >> "$GITHUB_ENV"
+        run: |
+          echo "WITH_TBB=${WITH_TBB:-$DEFAULT_WITH_TBB}" >> "$GITHUB_ENV"
+          echo "CPU_ARCH=${CPU_ARCH:-$DEFAULT_CPU_ARCH}" >> "$GITHUB_ENV"
 
       - name: Checkout GTSAM
         uses: actions/checkout@v6
@@ -238,6 +243,15 @@ jobs:
         run: |
           PYEXE=$(python -c "import sys; print(sys.executable.replace('\\\\', '/'))")
           echo "Python: $PYEXE"
+          # MSVC ignores GTSAM_BUILD_WITH_MARCH_NATIVE, and x64 MSVC defaults to SSE2 only.
+          # *_FLAGS_INIT adds /arch to every target (GTSAM, unstable, wrapper) without dropping
+          # CMake's MSVC defaults. All C++ must use the same setting, or Eigen's memory
+          # alignment differs between files and the program crashes.
+          ARCH_FLAGS=()
+          if [ "$CPU_ARCH" != "SSE2" ]; then
+            ARCH_FLAGS=(-DCMAKE_CXX_FLAGS_INIT="/arch:$CPU_ARCH" -DCMAKE_C_FLAGS_INIT="/arch:$CPU_ARCH")
+          fi
+          echo "CPU arch: $CPU_ARCH"
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGTSAM_BUILD_WITH_WERROR=OFF \
@@ -260,7 +274,9 @@ jobs:
             -DBOOST_INCLUDEDIR="$BOOST_INCLUDEDIR" \
             -DBOOST_LIBRARYDIR="$BOOST_LIBRARYDIR" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            "${ARCH_FLAGS[@]}"
+          grep -E "^CMAKE_CXX_FLAGS:" build/CMakeCache.txt
           # GTSAM silently falls back to no-TBB if find_package(TBB) fails; make that an error.
           if [ "$WITH_TBB" = "ON" ]; then
             grep -q "^#define GTSAM_USE_TBB" build/gtsam/config.h || { echo "::error::TBB requested but not found by CMake"; exit 1; }
@@ -298,7 +314,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
-          name: gtsam-wheel-win_amd64-py${{ matrix.python }}
+          name: gtsam-wheel-win_amd64-py${{ matrix.python }}-${{ env.CPU_ARCH }}
           path: wheelhouse/*.whl
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
@@ -328,7 +344,6 @@ jobs:
           EOF
 
       - name: GTSAM Python unit tests
-        if: github.event_name == 'schedule' || inputs.run_tests
         continue-on-error: true
         run: |
           VPY="$RUNNER_TEMP/venv/Scripts/python.exe"
@@ -397,7 +412,7 @@ jobs:
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes "$(cat <<EOF
           Latest build: ${SRC}
           Built $(date -u '+%Y-%m-%d %H:%M UTC') by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          Keeps the newest ${KEEP} wheels per Python version.
+          Keeps the newest ${KEEP} wheels per Python version. CPU instruction set: see the run's artifact names (default ${DEFAULT_CPU_ARCH}).
 
           Install the newest one for your Python:
               pip install --pre gtsam-develop --find-links ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/expanded_assets/${RELEASE_TAG}
