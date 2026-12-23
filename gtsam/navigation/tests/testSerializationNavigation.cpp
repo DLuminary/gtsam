@@ -31,6 +31,7 @@
 #include <gtsam/navigation/DopplerFactor.h>
 #include <gtsam/navigation/GPSFactor.h>
 #include <gtsam/navigation/GalileanImuFactor.h>
+#include <gtsam/navigation/GnssBiases.h>
 #include <gtsam/navigation/HeadingFactor.h>
 #include <gtsam/navigation/ImuFactor.h>
 #include <gtsam/navigation/ImuFactorWithGravity.h>
@@ -557,6 +558,26 @@ TEST(PseudorangeFactor, Serialization) {
   EXPECT(equalsObj(f));
   EXPECT(equalsXML(f));
   EXPECT(equalsBinary(f));
+}
+
+/* ************************************************************************* */
+TEST(GnssBiases, Serialization) {
+  const auto huber = noiseModel::mEstimator::Huber::Create(
+      1.345, noiseModel::mEstimator::Base::Scalar);
+  const Point3 base(0, 0, 0), first(2e7, 0, 1e7), second(0, 2e7, 1e7);
+  BiasedPseudorangeFactor code(0, 1, {2, 3}, huber);
+  code.add(first, 2.2e7, 0.8);
+  code.add(second, 2.3e7, 0.9, Vector2(1, -4));
+  EXPECT(equalsObj(code));
+  EXPECT(equalsXML(code));
+  EXPECT(equalsBinary(code));
+  BiasedDoubleDifferencePseudorangeFactor projected(
+      0, {2, 3}, gnss::ClockElimination::Projection, huber);
+  projected.add({base, first, first}, 1.0, 0.8);
+  projected.add({base, second, second}, 2.0, 0.9, Vector2(1, -4));
+  EXPECT(equalsObj(projected));
+  EXPECT(equalsXML(projected));
+  EXPECT(equalsBinary(projected));
 }
 
 /* ************************************************************************* */

@@ -45,7 +45,10 @@ template <class Model, size_t RowKeys = 0>
 struct EpochPolicyBase {
   static constexpr size_t rowKeyCount = RowKeys;
   static constexpr bool rowDependentSharedJacobian = false;
+  /// Whether the epoch can share receiver biases, see BiasedPolicy.
+  static constexpr bool hasBiases = false;
 
+  static constexpr size_t biasCount() { return 0; }
   static void prepare(Model&, const LeverArm&) {}
 };
 
@@ -192,6 +195,9 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
   }
 #endif
 
+  /// Number of keys that all observations share: states, scalars and biases.
+  size_t sharedCount() const { return widths.size() + policy_.biasCount(); }
+
   Point3 antennaPosition(const PositionState<Arm>& state,
                          Matrix36* H = nullptr) const {
     if constexpr (Arm) {
@@ -205,7 +211,7 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
     RowKeys result{};
     if constexpr (rowKeyCount != 0) {
       for (size_t j = 0; j < rowKeyCount; ++j)
-        result[j] = this->keys_[Slots::column(widths.size(), row, j)];
+        result[j] = this->keys_[Slots::column(sharedCount(), row, j)];
     }
     return result;
   }
@@ -223,6 +229,12 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
   template <class Archive>
   void serializeObservations(Archive& ar, bool allowZeroFirst = false) {
     epoch_.serialize(ar, allowZeroFirst);
+    if constexpr (Policy::hasBiases) {
+      ar& BOOST_SERIALIZATION_NVP(policy_);
+      if (policy_.size() != epoch_.size() ||
+          (!this->keys_.empty() && this->keys_.size() < sharedCount()))
+        throw std::invalid_argument("Invalid GNSS bias coefficients");
+    }
     if constexpr (rowKeyCount != 0) {
       std::vector<RowKeys> bindings;
       if constexpr (Archive::is_saving::value) {
@@ -235,11 +247,11 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
         const auto keys = this->keys_;
         static_cast<Slots&>(*this) = Slots{};
         if (keys.empty() && bindings.empty() && epoch_.empty()) return;
-        if (bindings.size() != epoch_.size() || keys.size() < widths.size())
+        if (bindings.size() != epoch_.size() || keys.size() < sharedCount())
           throw std::invalid_argument("Invalid GNSS batch bindings");
-        this->keys_.resize(widths.size());
+        this->keys_.resize(sharedCount());
         for (const auto& rowKeys : bindings)
-          Slots::append(this->keys_, widths.size(), rowKeys);
+          Slots::append(this->keys_, sharedCount(), rowKeys);
         if (keys != this->keys_)
           throw std::invalid_argument("Invalid GNSS batch key order");
       }
@@ -269,9 +281,10 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
     if constexpr (Arm) policy_.prepare(model, this->arm_);
     if constexpr (rowKeyCount != 0) {
       epoch_.reserveNext();
-      Slots::append(this->keys_, widths.size(), rowKeys);
+      Slots::append(this->keys_, sharedCount(), rowKeys);
     }
     epoch_.push(std::move(model), measured, sigma, allowZero);
+    if constexpr (Policy::hasBiases) policy_.append();
   }
 
   /// Append an observation with independent per-row noise.
@@ -317,6 +330,9 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
             const auto clock = policy_.clock(clocks...);
             for (size_t i = 0; i < epoch_.size(); ++i)
               errors(i) = rowResidual(i, antenna, clock.first, nullptr, &values);
+            if constexpr (Policy::hasBiases)
+              policy_.addErrors(values, this->keys_.data() + widths.size(),
+                                errors);
             return errors;
           },
           std::make_index_sequence<widths.size()>{});
@@ -416,7 +432,7 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
 
  protected:
   VerticalBlockMatrix allocateAugmented(Eigen::Index n) const {
-    if constexpr (rowKeyCount == 0) {
+    if constexpr (rowKeyCount == 0 && !Policy::hasBiases) {
       return VerticalBlockMatrix(widths, n, true);
     } else {
 #if EIGEN_VERSION_AT_LEAST(3, 4, 0)
@@ -498,13 +514,18 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
             }
             if constexpr (rowKeyCount != 0) {
               for (size_t role = 0; role < rowKeyCount; ++role) {
-                writeBlock(matrix, i, Slots::column(widths.size(), i, role),
+                writeBlock(matrix, i, Slots::column(sharedCount(), i, role),
                            derivatives[role]);
               }
             }
           }
         },
         std::make_index_sequence<widths.size()>{});
+    if constexpr (Policy::hasBiases) {
+      matrix.middleCols(columnOffsets.back(), policy_.biasCount()) =
+          policy_.coefficients();
+      policy_.addErrors(values, this->keys_.data() + widths.size(), b, -1.0);
+    }
     return Ab;
   }
 
@@ -524,7 +545,7 @@ class MeasurementFactor<Model, Arm, std::tuple<States...>,
     if constexpr (rowKeyCount != 0) {
       for (size_t j = 0; j < rowKeyCount; ++j)
         scalars[j] = values->at<double>(
-            this->keys_[Slots::column(widths.size(), index, j)]);
+            this->keys_[Slots::column(sharedCount(), index, j)]);
     }
     return policy_.predict(epoch_.model(index), antenna, clock, scalars, H,
                            derivatives) -

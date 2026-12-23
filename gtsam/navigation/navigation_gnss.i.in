@@ -213,6 +213,40 @@ virtual class PseudorangeFactor : gtsam::NoiseModelFactor {
   void serialize() const;
 };
 
+#include <gtsam/navigation/GnssBiases.h>
+virtual class BiasedPseudorangeFactor : gtsam::NoiseModelFactor {
+  BiasedPseudorangeFactor(
+      gtsam::Key positionKey, gtsam::Key clockKey,
+      const gtsam::KeyVector& biasKeys,
+      const gtsam::noiseModel::mEstimator::Base* robust = nullptr);
+  void add(const gtsam::gnss::Pseudorange& model, double measured,
+           double sigma = 1.0,
+           const gtsam::Vector& coefficients = gtsam::Vector());
+  const gtsam::gnss::Epoch<gtsam::gnss::Pseudorange>& epoch() const;
+  @pybind_lambda
+  gtsam::noiseModel::mEstimator::Base* robust() const;
+
+  // enable serialization functionality
+  void serialize() const;
+};
+
+virtual class BiasedDoubleDifferencePseudorangeFactor : gtsam::NoiseModelFactor {
+  BiasedDoubleDifferencePseudorangeFactor(
+      gtsam::Key positionKey, const gtsam::KeyVector& biasKeys,
+      gtsam::ClockElimination mode = gtsam::ClockElimination::DoubleDifference,
+      const gtsam::noiseModel::mEstimator::Base* robust = nullptr);
+  gtsam::ClockElimination clockElimination() const;
+  void add(const gtsam::gnss::DifferencedPseudorange& model, double measured,
+           double sigma = 1.0,
+           const gtsam::Vector& coefficients = gtsam::Vector());
+  const gtsam::gnss::Epoch<gtsam::gnss::DifferencedPseudorange>& epoch() const;
+  @pybind_lambda
+  gtsam::noiseModel::mEstimator::Base* robust() const;
+
+  // enable serialization functionality
+  void serialize() const;
+};
+
 virtual class UndifferencedPseudorangeFactor : gtsam::NoiseModelFactor {
   UndifferencedPseudorangeFactor(gtsam::Key receiverPositionKey,
       gtsam::Key receiverClockBiasKey,
