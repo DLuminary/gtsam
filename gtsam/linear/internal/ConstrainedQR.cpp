@@ -15,23 +15,97 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <vector>
 
 namespace gtsam::noiseModel::internal {
 namespace {
 
-// Coefficients of hard rows up to this size are not used as exact pivots.
-constexpr double hardCutoff = 1e-9;
+constexpr double epsilon = std::numeric_limits<double>::epsilon();
+
+// Choose exact rows that do not depend on each other, in their original order.
+// Only roundoff would be left of the other ones, and it could act as one more
+// hard constraint.
+std::vector<size_t> independentRows(const Eigen::Ref<const Matrix>& rows) {
+  const Eigen::Index n = rows.cols();
+  std::vector<size_t> selected, coupled(rows.rows());
+  std::iota(coupled.begin(), coupled.end(), 0);
+  if (n == 0 || !rows.allFinite()) return coupled;
+
+  // The only row with some variable does not depend on the others. This quick
+  // check saves time, for example with exact dynamics.
+  for (size_t previous = 0; previous != coupled.size();) {
+    previous = coupled.size();
+    for (Eigen::Index k = 0; k < n; ++k) {
+      const auto hasVariable = [&](size_t i) { return rows(i, k) != 0.0; };
+      const auto row =
+          std::find_if(coupled.begin(), coupled.end(), hasVariable);
+      if (row == coupled.end() ||
+          std::any_of(row + 1, coupled.end(), hasVariable))
+        continue;
+      selected.push_back(*row);
+      coupled.erase(row);
+    }
+  }
+
+  // Eliminate the others with complete pivoting, until only roundoff is left.
+  // Each column of A is one of these rows. Scale the variables, because they
+  // can have very different units.
+  const Eigen::Index count = coupled.size();
+  Matrix A(n, count);
+  for (Eigen::Index i = 0; i < count; ++i)
+    A.col(i) = rows.row(coupled[i]).transpose();
+  for (Eigen::Index k = 0; k < n; ++k) {
+    const double size = A.row(k).lpNorm<Eigen::Infinity>();
+    if (size > 0.0) A.row(k) /= size;
+  }
+
+  // The roundoff of a coefficient is about epsilon times its largest term, and
+  // grows with the number of rows. A row is independent if one of its
+  // coefficients is larger. Computed rows already come with some roundoff, so
+  // the tolerance is at least that of eight rows.
+  const double tolerance = 8.0 * epsilon * std::max<Eigen::Index>(count, 8);
+  Matrix terms = A.cwiseAbs();
+  const auto excess = [&](Eigen::Index i) {
+    return A.col(i).cwiseAbs() - tolerance * terms.col(i);
+  };
+  Vector largest(count);
+  for (Eigen::Index i = 0; i < count; ++i) largest(i) = excess(i).maxCoeff();
+  Eigen::Index rank = 0;
+  for (; rank < count; ++rank) {
+    Eigen::Index best, k;
+    if (largest.tail(count - rank).maxCoeff(&best) <= 0.0) break;
+    best += rank;
+    std::swap(coupled[rank], coupled[best]);
+    std::swap(largest(rank), largest(best));
+    A.col(rank).swap(A.col(best));
+    terms.col(rank).swap(terms.col(best));
+    excess(rank).maxCoeff(&k);
+    for (Eigen::Index i = rank + 1; i < count; ++i) {
+      if (terms(k, i) == 0.0) continue;
+      const double factor = A(k, i) / A(k, rank);
+      terms.col(i) = terms.col(i).cwiseMax(std::abs(factor) * terms.col(rank));
+      // The factor has the roundoff of both coefficients that it divides.
+      const double factorTerm = terms(k, i) / std::abs(A(k, rank));
+      terms.col(i) = terms.col(i).cwiseMax(factorTerm * A.col(rank).cwiseAbs());
+      A.col(i) -= factor * A.col(rank);
+      largest(i) = excess(i).maxCoeff();
+    }
+  }
+  selected.insert(selected.end(), coupled.begin(), coupled.begin() + rank);
+  std::sort(selected.begin(), selected.end());
+  return selected;
+}
 
 // GTSAM selects exact/finite pivots; Eigen performs all orthogonal transforms.
 class ConstrainedQRWorkspace {
   Matrix& output_;
   const size_t variables_, maximumRank_;
-  const double rankTolerance_, hardTolerance_;
+  const double rankTolerance_;
   Matrix finite_, hard_, conditionals_;
-  Matrix hardScale_;  // Size of the terms that add up to each entry of hard_
-  Vector reference_, precisions_, scratch_;
+  Matrix hardTerms_;  // Largest term that was added to each entry of hard_
+  Vector reference_, precisions_, scratch_, factors_;
   Eigen::RowVectorXd row_;
   std::vector<size_t> pivots_;
   size_t finiteStart_ = 0, hardCount_ = 0;
@@ -44,9 +118,6 @@ class ConstrainedQRWorkspace {
         maximumRank_(std::min<size_t>(augmented.rows(), variables_)),
         rankTolerance_(64.0 * std::numeric_limits<double>::epsilon() *
                        std::max<size_t>(augmented.rows(), variables_)),
-        // Finite rows add no roundoff to hard rows, so do not count them.
-        hardTolerance_(64.0 * std::numeric_limits<double>::epsilon() *
-                       variables_),
         conditionals_(maximumRank_, variables_ + 1),
         reference_(Vector::Zero(variables_)),
         precisions_(maximumRank_),
@@ -104,30 +175,31 @@ class ConstrainedQRWorkspace {
                                 .array()
                                 .square();
     }
-    hardScale_.resize(hardCount_, variables_);
-    for (size_t i = 0; i < hardCount_; ++i) {
+    for (size_t i = 0; i < hardCount_; ++i)
       hard_.row(i) = output_.row(hardRows[i]);
-      // Below the cutoff, a coefficient can be roundoff of the largest one.
-      const auto sizes = hard_.row(i).head(variables_).cwiseAbs();
-      hardScale_.row(i) = (sizes.array() > hardCutoff)
-                              .select(sizes, sizes.lpNorm<Eigen::Infinity>());
+    if (hardCount_ > 1) {
+      const auto independent = independentRows(hard_.leftCols(variables_));
+      hardCount_ = independent.size();
+      for (size_t i = 0; i < hardCount_; ++i)
+        if (independent[i] != i) hard_.row(i) = hard_.row(independent[i]);
     }
+    hardTerms_.setZero(hardCount_, variables_);
+    factors_.resize(hardCount_);
   }
 
-  // Whether a coefficient of a hard row is more than roundoff.
-  bool significant(size_t row, size_t column) const {
-    return std::abs(hard_(row, column)) >
-           hardTolerance_ * hardScale_(row, column);
-  }
-
-  // Keep the existing hard coefficient cutoff and weighted rank criterion.
+  // Keep the existing hard coefficient cutoff and weighted rank criterion. A
+  // coefficient that can be roundoff of its terms is not an exact pivot either.
+  // The limit is empirical: roundoff of more than 64 epsilons does occur in
+  // long eliminations, and the exact positions at two GPS times that are 0.1 ms
+  // apart still differ by 379 epsilons.
   std::optional<size_t> selectHardRow(size_t column) const {
     std::optional<size_t> selected;
-    double largest = hardCutoff;
+    double largest = 1e-9;
     for (size_t i = 0; i < hardCount_; ++i) {
-      if (std::abs(hard_(i, column)) > largest && significant(i, column)) {
-        largest = std::abs(hard_(i, column));
+      const double size = std::abs(hard_(i, column));
+      if (size > largest && size > 256.0 * epsilon * hardTerms_(i, column)) {
         selected = i;
+        largest = size;
       }
     }
     return selected;
@@ -154,31 +226,33 @@ class ConstrainedQRWorkspace {
         (inversePivot * row_.tail(variables_ - column));
   }
 
-  // Substitute an accepted equation into the hard rows, where `scale` has the
-  // size of the terms in it. Leave out roundoff, because dividing it by a small
-  // pivot would turn it into a wrong constraint.
-  void substituteHard(size_t column, const Eigen::RowVectorXd& scale) {
-    const double pivot = std::abs(row_(column));
-    for (size_t i = 0; i < hardCount_; ++i) {
-      if (!significant(i, column)) continue;
-      // The factor has the roundoff of both coefficients that it divides.
-      const double factor = std::abs(hard_(i, column)) / pivot;
-      const double factorScale =
-          (hardScale_(i, column) + factor * scale(column)) / pivot;
-      hardScale_.row(i) +=
-          factor * scale + factorScale * row_.head(variables_).cwiseAbs();
-      substitute(hard_, i, 1, column, 1.0 / row_(column));
+  // Substitute an accepted equation into the hard rows, and keep track of the
+  // largest term in each coefficient. If the terms cancel, only roundoff is
+  // left. Set it to zero, or a finite row with a small pivot could amplify it.
+  // A few epsilons are enough for this. What is larger could be real.
+  void substituteHard(size_t column) {
+    auto factors = factors_.head(hardCount_);
+    factors =
+        hard_.col(column).head(hardCount_).cwiseAbs() / std::abs(row_(column));
+    if (factors.isZero(0.0)) return;
+    substitute(hard_, 0, hardCount_, column, 1.0 / row_(column));
+    for (size_t k = column + 1; k < variables_; ++k) {
+      if (row_(k) == 0.0) continue;
+      for (size_t i = 0; i < hardCount_; ++i) {
+        double& term = hardTerms_(i, k);
+        term = std::max(term, std::abs(row_(k)) * factors(i));
+        if (std::abs(hard_(i, k)) <= 8.0 * epsilon * term) hard_(i, k) = 0.0;
+      }
     }
   }
 
   void eliminateHard(size_t column, size_t selected) {
     row_ = hard_.row(selected);
-    const Eigen::RowVectorXd scale = hardScale_.row(selected);
     append(column, std::numeric_limits<double>::infinity());
     --hardCount_;
     if (selected != hardCount_) {
       hard_.row(selected) = hard_.row(hardCount_);
-      hardScale_.row(selected) = hardScale_.row(hardCount_);
+      hardTerms_.row(selected) = hardTerms_.row(hardCount_);
     }
     // Exact substitution can transfer finite information to later columns.
     const size_t remaining = variables_ - column - 1;
@@ -191,7 +265,7 @@ class ConstrainedQRWorkspace {
             .square();
     substitute(finite_, finiteStart_, finite_.rows() - finiteStart_, column,
                1.0 / row_(column));
-    substituteHard(column, scale);
+    substituteHard(column);
   }
 
   void eliminateFinite(size_t column) {
@@ -226,9 +300,7 @@ class ConstrainedQRWorkspace {
     row_.tail(variables_ - column) =
         finite_.row(finiteStart_).tail(variables_ - column) / diagonal;
     append(column, diagonal * diagonal);
-    // Coefficients below the cutoff still count if this variable is large.
-    if (hardCount_ > 0)
-      substituteHard(column, row_.head(variables_).cwiseAbs());
+    substituteHard(column);
     ++finiteStart_;
   }
 
@@ -244,7 +316,6 @@ class ConstrainedQRWorkspace {
     // work.
     tryFullQR_ = false;
     const auto scales = reference_.tail(width);
-    const double epsilon = std::numeric_limits<double>::epsilon();
     if (scales.minCoeff() < epsilon * scales.maxCoeff()) return false;
     Eigen::HouseholderQR<Matrix> qr(
         finite_.block(finiteStart_, column, count, width));
