@@ -50,6 +50,13 @@ namespace gtsam {
   template <class FACTOR>
   struct FactorTypeInfo
       : boost::serialization::extended_type_info_typeid<FACTOR> {
+    // Boost also asks the type itself for its only object. Without this, the
+    // base class would answer with a second one.
+    static const FactorTypeInfo& get_const_instance() {
+      return boost::serialization::singleton<
+          FactorTypeInfo>::get_const_instance();
+    }
+
     const boost::serialization::extended_type_info*
     get_derived_extended_type_info(const FACTOR& factor) const {
       // Boost also knows types that some code only archives by value. It can
