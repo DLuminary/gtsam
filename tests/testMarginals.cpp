@@ -568,6 +568,40 @@ TEST(Marginals, covarianceWithHardRelation) {
                           noiseModel::Constrained::All(2))));
 }
 
+// The relation of x2 and x3 is so tight that the information of the other
+// factors gets lost next to its square: 2^56 + 1 is 2^56 in double precision.
+// Eliminating x3 first avoids that in the Bayes tree, but not in these queries.
+// They fail with Cholesky, so they need QR.
+TEST(Marginals, covarianceNextToTightRelation) {
+  const double sigmas[] = {1.0, 1.0, std::pow(2.0, -28)};
+  NonlinearFactorGraph graph;
+  Values values;
+  graph.addPrior(0, 0.0, noiseModel::Constrained::All(1));
+  values.insert(0, 0.0);
+  for (const Key i : {1, 2, 3}) {
+    graph.emplace_shared<BetweenFactor<double>>(
+        i - 1, i, 0.0, noiseModel::Isotropic::Sigma(1, sigmas[i - 1]));
+    values.insert(i, 0.0);
+  }
+  const Marginals marginals(graph, values, Ordering{3, 2, 1, 0});
+
+  EXPECT(
+      assert_equal(Matrix(2.0 * I_1x1), marginals.marginalCovariance(3), 1e-6));
+  EXPECT(assert_equal(Matrix(0.5 * I_1x1), marginals.marginalInformation(3),
+                      1e-6));
+  EXPECT(assert_equal(Matrix(0.5 * I_1x1),
+                      marginals.marginalFactor(3)->information(), 1e-6));
+  const KeyVector query{1, 3};
+  const Matrix2 covariance{{1.0, 1.0}, {1.0, 2.0}};
+  const Matrix2 information{{2.0, -1.0}, {-1.0, 1.0}};
+  EXPECT(assert_equal(Matrix(covariance),
+                      marginals.jointMarginalCovariance(query).fullMatrix(),
+                      1e-6));
+  EXPECT(assert_equal(Matrix(information),
+                      marginals.jointMarginalInformation(query).fullMatrix(),
+                      1e-6));
+}
+
 }  // namespace marginals_hard_constraints
 /* ************************************************************************* */
 
