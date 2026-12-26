@@ -269,12 +269,14 @@ TEST(JacobianFactor, Hessian_conversionFlatGradient) {
 }
 
 /* ************************************************************************* */
-// Roundoff in the large information of one variable, here 1e16 + 2, does not
-// hide the gradient of another variable without any information.
-TEST(JacobianFactor, Hessian_conversionFlatGradientNextToRoundoff) {
-  for (const double large : {1e16, 1e16 + 2.0}) {
+// Neither roundoff in the large information of one variable, here 1e16 + 2, nor
+// its gradient hides the gradient of another variable without any information.
+TEST(JacobianFactor, Hessian_conversionFlatGradientNextToLargeVariable) {
+  for (const auto& [information, gradient] :
+       {std::pair(1e16, 1e8), std::pair(1e16 + 2.0, 1e8), std::pair(1.0, 1e6),
+        std::pair(9.0, 1e14)}) {
     for (const int flat : {0, 1}) {
-      Vector2 G(large, large), g(1e8, 1e8);
+      Vector2 G(information, information), g(gradient, gradient);
       G(flat) = 0.0;
       g(flat) = 10.0;
       CHECK_EXCEPTION(JacobianFactor(HessianFactor(0, G.asDiagonal(), g, 0.0)),
@@ -283,6 +285,35 @@ TEST(JacobianFactor, Hessian_conversionFlatGradientNextToRoundoff) {
       LONGS_EQUAL(
           1, JacobianFactor(HessianFactor(0, G.asDiagonal(), g, 0.0)).rows());
     }
+  }
+}
+
+/* ************************************************************************* */
+// The same for a direction without curvature, here (0, 3, -1). The constant
+// term of a QP does not hide its gradient either.
+TEST(JacobianFactor, Hessian_conversionFlatGradientNextToLargeConstant) {
+  const Matrix3 G{{1, 0, 0}, {0, 0.01, 0.03}, {0, 0.03, 0.09}};
+  for (const double constant : {0.0, 1e12, -1e12}) {
+    const auto rows = [&](const Vector3& g) {
+      return JacobianFactor(HessianFactor(0, Matrix(G), Vector(g), constant))
+          .rows();
+    };
+    CHECK_EXCEPTION(rows(Vector3(1e8, 3, -1)), IndeterminateSystemException);
+    LONGS_EQUAL(2, rows(Vector3(1e8, 1, 3)));
+  }
+}
+
+/* ************************************************************************* */
+// A gradient along a direction with hardly any curvature gives a very large
+// right-hand side. This does not change the gradient of the other variable.
+TEST(JacobianFactor, Hessian_conversionWeakGradient) {
+  const double a = 0.3, b = 0.1, c = b * b / a * (1.0 + 0x1p-47);
+  for (const bool weakFirst : {false, true}) {
+    const Matrix G =
+        weakFirst ? Matrix{{c, b}, {b, a}} : Matrix{{a, b}, {b, c}};
+    const Vector g = weakFirst ? Vector2(1, 0) : Vector2(0, 1);
+    const auto [A, d] = JacobianFactor(HessianFactor(0, G, g, 0.0)).jacobian();
+    EXPECT(assert_equal(g, Vector(A.transpose() * d), 1e-6));
   }
 }
 
@@ -296,7 +327,7 @@ TEST(JacobianFactor, Hessian_conversionRoundoffGradient) {
     EXPECT(assert_equal(Z_3x3, JacobianFactor(hessian).information()));
   }
   // The roundoff grows with the constant term.
-  const HessianFactor large(0, Z_3x3, 1e3 * g, -1e3);
+  const HessianFactor large(0, Z_3x3, 1e3 * g, 1e3);
   EXPECT(assert_equal(Z_3x3, JacobianFactor(large).information()));
 }
 

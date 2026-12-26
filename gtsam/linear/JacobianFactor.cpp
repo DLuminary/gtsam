@@ -142,27 +142,34 @@ JacobianFactor::JacobianFactor(const HessianFactor& factor)
   const Vector information = Ab.diagonal().head(n);
   auto [rank, success] = choleskyCareful(Ab, static_cast<int>(n));
   const double fitted = Ab.col(n).head(rank).squaredNorm();
+  const double tolerance =
+      4.0 * static_cast<double>(n + 1) * std::numeric_limits<double>::epsilon();
 
   // A Jacobian has no gradient along a direction without information, so reject
   // a Hessian that has one. In a semidefinite matrix, the rest of the gradient,
   // squared, is at most the rest of the information times the constant term.
   // Eliminating others can leave a variable without information, but with
   // roundoff in its gradient. As in choleskyCareful, 0.1 is roundoff then. But
-  // if the constant term is far too small for a sum of squares, this is a QP.
+  // if the constant term is clearly too small for a sum of squares, this is a
+  // QP, and the constant term says nothing about the gradient.
   if (success && static_cast<DenseIndex>(rank) < n) {
     const auto R = Ab.topLeftCorner(rank, n);
     const auto d = Ab.col(n).head(rank);
     const Vector gradientLeft = factor.linearTerm() - R.transpose() * d;
     const Vector informationLeft =
         (information - R.colwise().squaredNorm().transpose()).cwiseAbs();
+    // Each sum in R' * d has roundoff itself, relative to its own terms
+    const Vector roundoff =
+        tolerance * (R.cwiseAbs().transpose() * d.cwiseAbs());
     const double constant = factor.constantTerm();
-    const bool quadraticProgram = fitted > 0.01 && constant < 0.5 * fitted;
-    const double scale = std::max({1.0, std::abs(constant), fitted});
+    const bool quadraticProgram = fitted > 0.01 && constant < 0.99 * fitted;
+    const double scale = quadraticProgram ? 1.0 : std::max(1.0, constant);
     for (DenseIndex i = 0; i < n; ++i) {
       const bool lenient = information(i) < 1e-4 && !quadraticProgram;
-      const double roundoff =
+      const double limit =
           std::max(lenient ? 0.1 : 1e-10, 100.0 * informationLeft(i));
-      success &= gradientLeft(i) * gradientLeft(i) <= roundoff * scale;
+      success &= gradientLeft(i) * gradientLeft(i) <=
+                 limit * scale + roundoff(i) * roundoff(i);
     }
   }
   if (!success) throw IndeterminateSystemException(factor.keys().front());
@@ -170,9 +177,7 @@ JacobianFactor::JacobianFactor(const HessianFactor& factor)
   // What is left of the constant term gets its own row, unless it is roundoff.
   // It can be negative, for example in a QP. Then leave it out, as it does not
   // affect the solution.
-  const double roundoff = 4.0 * static_cast<double>(n + 1) *
-                          std::numeric_limits<double>::epsilon() * fitted;
-  if (Ab(n, n) > std::max(1e-12, roundoff)) {
+  if (Ab(n, n) > std::max(1e-12, tolerance * fitted)) {
     Ab(rank, n) = std::sqrt(Ab(n, n));
     ++rank;
   }

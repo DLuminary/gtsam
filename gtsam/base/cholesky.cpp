@@ -61,6 +61,7 @@ pair<size_t, bool> choleskyCareful(Matrix& ATA, int order) {
   // Find L with A = L * L', always taking the largest pivot that is left. A
   // small one can be all roundoff, and dividing by it would amplify that.
   Matrix L(A.rows(), n);
+  Vector remaining = Vector::Ones(n);  // 0 for variables that had their pivot
   Eigen::Index rank = 0, k;
   bool accurate = true;
   while (true) {
@@ -70,6 +71,11 @@ pair<size_t, bool> choleskyCareful(Matrix& ATA, int order) {
     auto column = L.col(rank);
     column = A.col(k);
     column.noalias() -= L.leftCols(rank) * L.row(k).head(rank).transpose();
+    // Only roundoff can be left here for variables that had their pivot. After
+    // a tiny pivot, a large right-hand side would amplify it, so leave it out.
+    // For the same reason, use the same value of this pivot everywhere.
+    column.head(n).array() *= remaining.array();
+    column(k) = pivot;
     // This pivot takes column(i)^2 / pivot from diagonal entry i. In a
     // semidefinite matrix, that is at most what is left there, so at most the
     // largest pivot, or roundoff. If it is well above, this pivot is roundoff.
@@ -79,6 +85,7 @@ pair<size_t, bool> choleskyCareful(Matrix& ATA, int order) {
       accurate &= internal::CholeskyCheck::acceptSquared(pivot, A(k, k));
       column /= std::sqrt(pivot);
       pivots -= column.head(n).cwiseAbs2();
+      remaining(k) = 0.0;
       ++rank;
     } else if ((pivots.array() - column.head(n).array().square() / pivot <
                     negativePivotThreshold &&
@@ -91,15 +98,17 @@ pair<size_t, bool> choleskyCareful(Matrix& ATA, int order) {
     pivots(k) = 0.0;
   }
 
-  // Only roundoff is left now, unless the matrix is indefinite. If a pivot was
-  // close to roundoff, those that were left out can be lost information. Then
-  // only accept a rest that is small in absolute terms.
+  // Only roundoff is left of the other variables now, unless the matrix is
+  // indefinite. If a pivot was close to roundoff, those that were left out can
+  // be lost information. Then only accept a rest that is small in absolute
+  // terms.
   if (rank > 0) {  // Eigen cannot update with an empty matrix
     ATA.selfadjointView<Eigen::Upper>().rankUpdate(L.leftCols(rank), -1.0);
   }
-  const Matrix rest = ATA.topLeftCorner(n, n).triangularView<Eigen::Upper>();
+  Matrix rest = ATA.topLeftCorner(n, n).triangularView<Eigen::Upper>();
+  rest = remaining.asDiagonal() * rest * remaining.asDiagonal();
   Vector limit = Vector::Constant(n, -negativePivotThreshold);
-  if (accurate || rank == n) limit = limit.cwiseMax(roundoff);
+  if (accurate) limit = limit.cwiseMax(roundoff);
   limit = limit.cwiseSqrt();
   const bool success =
       (rest.array().abs() < (limit * limit.transpose()).array()).all();

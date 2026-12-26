@@ -208,18 +208,19 @@ TEST(cholesky, choleskyCarefulLowRank) {
 }
 
 /* ************************************************************************* */
-// Cubic polynomials at positions 0, 10, ..., 70, so a few variables have much
-// more information than others. The matrix is semidefinite with rank 4, but
-// taking the pivots in order leaves a clearly negative one.
+// Some variables have much more information than others, about 1e15 instead of
+// 1e8. The matrix is semidefinite with rank 4, but taking the pivots in order
+// leaves a clearly negative one.
 TEST(cholesky, choleskyCarefulLargeRange) {
-  Matrix J(4, 8);
+  Matrix J(4, 12);
   for (int j = 0; j < J.cols(); ++j) {
-    const double x = 10.0 * j;
-    J.col(j) = 100.0 * Vector4(1.0, x, x * x, x * x * x);
+    const double size = std::pow(10.0, 4.0 + j / 3.0);
+    for (int i = 0; i < J.rows(); ++i)
+      J(i, j) = size * std::cos(1.0 + i * (1.0 + j));
   }
   size_t rank;
   EXPECT(carefulSquareRoot(J, &rank));
-  EXPECT(rank >= 4);
+  LONGS_EQUAL(4, rank);
 }
 
 /* ************************************************************************* */
@@ -266,6 +267,15 @@ TEST(cholesky, choleskyCarefulRoundoff) {
 }
 
 /* ************************************************************************* */
+// Roundoff in variables that had their pivot is not lost information, however
+// large it is. Here, it is about 1, and the second pivot is close to roundoff.
+TEST(cholesky, choleskyCarefulRoundoffOfPivots) {
+  const double a = 1e16 / 3.0, b = 1e16 / 7.0, c = b * b / a;
+  Matrix A{{a, b, 0.0}, {b, c * (1.0 + 0x1p-47), 0.0}, {0.0, 0.0, 0.0}};
+  EXPECT(choleskyCareful(A) == std::make_pair(size_t(2), true));
+}
+
+/* ************************************************************************* */
 // Indefinite matrices are reported, whichever entries show it.
 TEST(cholesky, choleskyCarefulIndefinite) {
   Matrix negative{{1.0, 0.0}, {0.0, -1.0}};
@@ -295,13 +305,13 @@ TEST(cholesky, choleskyCarefulSmallIndefinite) {
 }
 
 /* ************************************************************************* */
-// Next to entries of 1e16, a rest of -10 is roundoff. But if a pivot is close
+// Next to entries of 1e16, a rest of -18 is roundoff. But if a pivot is close
 // to roundoff as well, here 1000, the rest can hide lost information.
 TEST(cholesky, choleskyCarefulLargeRoundoff) {
   for (const double pivot : {0.0, 1000.0}) {
     Matrix A = Matrix::Zero(4, 4);
     A.topLeftCorner(2, 2) = Matrix{{1e16, 1e16}, {1e16, 1e16 + pivot}};
-    A.bottomRightCorner(2, 2) = Matrix{{1e16, 1e16}, {1e16, 1e16 - 10.0}};
+    A.bottomRightCorner(2, 2) = Matrix{{1e16, 1e16}, {1e16, 1e16 - 18.0}};
     EXPECT(choleskyCareful(A).second == (pivot == 0.0));
   }
 }
