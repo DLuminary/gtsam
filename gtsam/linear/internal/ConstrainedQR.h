@@ -19,10 +19,12 @@ namespace gtsam::noiseModel::internal {
 
 /**
  * Eliminate a local augmented Jacobian in its original column order. Exact
- * equations take priority over finite observations. A suitable finite remainder
- * is delegated to Eigen::HouseholderQR. Rank-deficient or poorly scaled systems
- * use Eigen Householder operations one column at a time, with row pivoting.
- * No normal equations are formed and the original weighted rank test is kept.
+ * equations take priority over finite observations. Exact equations that depend
+ * on others are dropped, also if they contradict them. A suitable finite
+ * remainder is delegated to Eigen::HouseholderQR. Rank-deficient or poorly
+ * scaled systems use Eigen Householder operations one column at a time, with
+ * row pivoting. No normal equations are formed and the original weighted rank
+ * test is kept.
  */
 SharedDiagonal constrainedQR(Matrix& augmented, const Vector& sigmas,
                              const Vector& mu);

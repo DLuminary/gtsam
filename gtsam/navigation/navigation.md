@@ -10,6 +10,7 @@ The `navigation` module in GTSAM provides specialized tools for inertial navigat
   - [Attitude Estimation](#attitude-estimation)
   - [IMU Preintegration](#imu-preintegration-see-also-below)
   - [GNSS Integration](#gnss-integration)
+  - [Body-Frame Velocity](#body-frame-velocity)
   - [Magnetic Field Integration](#magnetic-field-integration)
   - [Simulation Tools](#simulation-tools)
 - [AHRSFactor and Preintegration](#ahrsfactor-and-preintegration)
@@ -78,6 +79,20 @@ The constraints nest for a single direction: the heading is the azimuth part of 
 - [GNSS examples walkthrough](../../python/gtsam/examples/navigation/gnss/GnssExamples.md) maps all eight GNSS Python notebooks onto the three tables below.
 - **[GPSFactor](doc/GPSFactor.ipynb)**: Factor for incorporating GPS position measurements.
 - **[BarometricFactor](doc/BarometricFactor.ipynb)**: Incorporates barometric altitude measurements.
+
+### Body-Frame Velocity
+
+- **[BodyVelocityFactor](doc/BodyVelocityFactor.ipynb)**: Velocity over ground, measured by a body-fixed sensor such as a Doppler radar, a Doppler velocity log (DVL), or wheel odometry, with `BodyVelocityFactorCalib` for estimating the pose of the sensor and its scale.
+- **[NhcFactor](https://github.com/borglab/gtsam/blob/develop/gtsam/navigation/NhcFactor.h)**: Non-holonomic constraint of a wheeled vehicle, with `NhcFactorCalib` for estimating the pitch and yaw of its mounting.
+
+These factors connect a `Pose3` and a navigation-frame velocity, the variables of `ImuFactor`. They share one model, the velocity of a body-fixed point in a frame fixed to the body, and differ in what they measure and which constants they estimate:
+
+| Factor | Measurement | Also estimates |
+|---|---|---|
+| [`BodyVelocityFactor`](doc/BodyVelocityFactor.ipynb) | velocity; the noise model says which components | |
+| [`BodyVelocityFactorCalib`](doc/BodyVelocityFactor.ipynb) | the same | sensor pose and scale |
+| `NhcFactor` | zero lateral and vertical velocity | |
+| `NhcFactorCalib` | the same | mounting pitch and yaw |
 
 ### Magnetic Field Integration
 
@@ -364,22 +379,50 @@ In PPP, code and phase share a zenith wet delay $Z$ and a satellite-specific sla
 When $Z = I = 0$, the standalone and PPP factors produce identical residuals and Jacobians on their shared variables.
 Both phase factors take measurements in meters and carry ambiguity derivative $\lambda$ (meters per cycle).
 Migrating from the deprecated meter-valued standalone constructor therefore requires passing $\lambda$ after the satellite clock bias and dividing the old ambiguity estimate and standard deviation by $\lambda$.
+The model `gnss.CarrierPhase` has named constructors that supply $\lambda$ for each signal, such as `gnss.CarrierPhase.WithGpsL1(satellite)` and `gnss.CarrierPhase.WithGlonassG1(channel, satellite)`.
 For a real-data comparison of five single-receiver trajectory estimators on GPS measurements, see the [GNSS carrier-phase odometry example](../../python/gtsam/examples/navigation/gnss/GnssOdometryExample.ipynb).
+
+#### Receiver clock dynamics
+
+[TwoStateClockFactorScalar](https://github.com/borglab/gtsam/blob/develop/gtsam/navigation/TwoStateClockFactor.h) links the receiver bias $b$ in seconds and drift $d$ in seconds per second across epochs. It predicts $b_k=b_{k-1}+\Delta t\,d_{k-1}$ and $d_k=d_{k-1}$, then weighs the two prediction errors jointly. Random changes in frequency affect the final drift and accumulate into the bias, so the process covariance contains a cross term $S_d\Delta t^2/2$.
+
+Use the same bias keys in the code or carrier-phase factors and the clock transitions. Initialize the bias and drift states, add observations or priors that anchor them, and start a new clock segment after a receiver reset. Each transition uses its own elapsed time.
+
+```cpp
+graph.emplace_shared<gtsam::TwoStateClockFactorScalar>(
+    previousBiasKey, previousDriftKey, currentBiasKey, currentDriftKey,
+    deltaTime, biasSpectralDensity, driftSpectralDensity);
+```
+
+The spectral densities describe white frequency noise and random-walk frequency noise. Use `FromAllan` with the oscillator's fitted $h_0$ and $h_{-2}$ coefficients, or supply a two-dimensional noise model directly. `TwoStateClockFactor` provides the same transition for graphs that store each epoch's clock as a single `Vector2` in bias-then-drift order.
+
+The [Standalone GNSS notebook](doc/gnss/GnssFactors.ipynb) shows how the clock factor estimates bias and drift through a gap in pseudorange observations.
 
 (gnss-doppler)=
 ### 2. Velocity from Doppler
 
 Two factor families (four classes including `Arm` variants) batch epoch observations to estimate receiver velocity in m/s.
 For `DopplerFactor`, construct a `RangeRate` model from the satellite position, velocity, and clock drift together with the nominal receiver position, then pass it with the measured range rate $-\lambda D$ (m/s) and optional `sigma` to `DopplerFactor.add(...)`, where $D$ is the Doppler shift in Hz.
-For `SingleDifferenceDopplerFactor`, construct an `InterSatRangeRate` from the reference and target `RangeRate` models at the same nominal receiver position and pass the reference-minus-target measurement to `add(...)`.
-The reference model can be reused across pairs, as shown in the [single-difference velocity example](../../python/gtsam/examples/navigation/gnss/SingleDifferenceDopplerExample.ipynb).
+For `SingleDifferenceDopplerFactor`, pass the same per-satellite models, measured rates and sigmas to `add(...)`.
+Weighted projection removes receiver drift by default. Select `ClockElimination::DoubleDifference` to difference against the first satellite.
+Huber applies one weight to the whole epoch by default. For a separate weight per satellite, use the scalar reweighting scheme with projection.
+
+```python
+estimator = gtsam.noiseModel.mEstimator
+huber = estimator.Huber.Create(1.345, estimator.Base.ReweightScheme.Scalar)
+factor = gtsam.SingleDifferenceDopplerFactor(velocity_key, gtsam.ClockElimination.Projection, huber)
+for range_rate, measured, sigma in observations:
+    factor.add(range_rate, measured, sigma)
+```
+
+See the [single-difference velocity example](../../python/gtsam/examples/navigation/gnss/SingleDifferenceDopplerExample.ipynb).
 
 ![Factor graphs for standalone and single-difference Doppler.](doc/gnss/fgz/table-2-velocity-from-doppler.svg)
 
 | Model | Doppler | Clock treatment |
 | --- | --- | --- |
 | [Standalone](doc/gnss/DopplerFactors.ipynb) | `DopplerFactor` | Supply the clock keys in chronological order. The range-rate term is $c(b_k-b_{k-1})/\Delta t$. |
-| [Single difference](doc/gnss/SingleDifferenceDopplerFactors.ipynb) | `SingleDifferenceDopplerFactor` | Difference two satellites observed by one receiver to cancel its clock drift. |
+| [Single difference](doc/gnss/SingleDifferenceDopplerFactors.ipynb) | `SingleDifferenceDopplerFactor` | Eliminate receiver clock drift by projection or satellite differencing. |
 
 The `Arm` variants order keys as body pose, body velocity, and any clock keys, with pose and velocity expressed in the same frame.
 The predicted antenna velocity is $v_o + R(\omega \times b)$ for body-origin velocity $v_o$, whereas omitting $\omega$ assumes zero rotational velocity.

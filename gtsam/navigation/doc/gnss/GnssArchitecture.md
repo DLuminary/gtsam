@@ -74,6 +74,13 @@ struct CarrierPhase {
                const Point3& satellitePosition,      // s
                double satelliteClockBias = 0.0);     // b_s
 
+  CarrierPhase(CdmaSignal signal,
+               const Point3& satellitePosition,
+               double satelliteClockBias = 0.0);
+  CarrierPhase(FdmaSignal signal, int channel,
+               const Point3& satellitePosition,
+               double satelliteClockBias = 0.0);
+
   // L(p, b_r, N)
   double operator()(const Point3& position,                         // p
                     double clockBias,                               // b_r
@@ -85,6 +92,23 @@ struct CarrierPhase {
 ```
 
 Because `CarrierPhase` stores $\lambda$ per observation, it supports [multi-frequency batches](https://gssc.esa.int/navipedia/index.php/GPS_Signal_Plan) directly.
+In C++, a signal identifier selects the carrier frequency $f$ and the model computes $\lambda=c/f$. A numeric argument supplies the wavelength directly in meters per cycle.
+
+```cpp
+// Choose one form for each observation.
+phase.add(key, {CdmaSignal::GpsL1, sat}, measured, sigma);
+phase.add(key, {FdmaSignal::GlonassG1, channel, sat}, measured, sigma);
+phase.add(key, {wavelength, sat}, measured, sigma);
+```
+
+For a given `CdmaSignal`, all satellites share the same carrier frequency and use different codes.
+The supported signals are GPS L1, L2 and L5, Galileo E1, E5a, E5b, E5 and E6, BeiDou B1I, B1C, B2a, B2b (also B2I) and B3I, and QZSS L1, L2 and L5.
+`FdmaSignal` requires the satellite's [signed frequency channel](https://gssc.esa.int/navipedia/index.php/GLONASS_Signal_Plan) $k$ from −7 to 6 because each satellite transmits at $1602+0.5625k$ MHz in G1 and $1246+0.4375k$ MHz in G2.
+The GLONASS frequency channel is distinct from the satellite slot number.
+The scoped enums prevent accidental conversion to a numeric wavelength and let the compiler check when a channel is required.
+
+Python and MATLAB expose the `With` templates as named constructors. For example, `CarrierPhase::With<CdmaSignal::GpsL1>(sat)` becomes `CarrierPhase.WithGpsL1(sat)`, and `CarrierPhase::With<FdmaSignal::GlonassG1>(channel, sat)` becomes `CarrierPhase.WithGlonassG1(channel, sat)`.
+
 Reuse an ambiguity key while a receiver maintains continuous lock on the same satellite and signal; a [cycle slip](https://gssc.esa.int/navipedia/index.php/Carrier_Phase_Cycle-Slip_Detection) starts a new tracking arc with a fresh key, and [integer ambiguity resolution](AmbiguityGraph.ipynb) runs as a separate step.
 
 ### 1.3. `RangeRate`
@@ -183,7 +207,8 @@ Both coefficients default to `1.0` (zenith and reference frequency), and only ca
 
 ## 2. Differenced models
 
-Differenced constructors place the shared base position first (preceded by wavelength for phase), followed by the base satellite position and then the rover satellite position; for Doppler differences, the shared reference rate precedes its target.
+Differenced range and phase models take the base position, the satellite position at the base time and the satellite position at the rover time, in that order.
+Phase models take the signal and any required channel, or the wavelength, before these positions.
 All measurements, predictions, and Jacobians follow the same sign convention, namely rover minus base between receivers and reference minus target between satellites.
 
 ### 2.1. `DifferencedPseudorange`
@@ -216,6 +241,7 @@ This means only the rover term contributes to the position Jacobian, while the e
 ### 2.2. `DifferencedCarrierPhase`
 
 `DifferencedCarrierPhase` adds the rover-minus-base ambiguity $\Delta N_s=N_{R,s}-N_{B,s}$ in cycles, scaled by the wavelength $\lambda$.
+For GPS L1, use `{CdmaSignal::GpsL1, basePosition, satelliteAtBase, satelliteAtRover}` in a C++ factor's `add` call or `DifferencedCarrierPhase.WithGpsL1(basePosition, satelliteAtBase, satelliteAtRover)` in Python and MATLAB.
 
 $$
 h_s(p_R,\Delta N_s)=g_s(p_R)+\lambda\Delta N_s.
@@ -239,31 +265,23 @@ struct DifferencedCarrierPhase {
 };
 ```
 
-### 2.3. `InterSatRangeRate`
+### 2.3. Clock drift elimination for Doppler
 
-`InterSatRangeRate` subtracts the range rates of two satellites at a single receiver in **reference $j$ minus target $i$** order, cancelling the common receiver clock drift.
+In `DoubleDifference` mode, `SingleDifferenceDopplerFactor` subtracts the range rates of two satellites at a single receiver in **reference $j$ minus target $i$** order, cancelling the common receiver clock drift.
 
 $$
 h_i(v)=\dot P_j(v,0)-\dot P_i(v,0)=(a_j-a_i)^{\mathsf T}v+(q_j-q_i).
 $$
 
-```cpp
-struct InterSatRangeRate {
-  Vector3 velocityGradient;  // a_j − a_i
-  double satelliteRate;      // q_j − q_i
-
-  InterSatRangeRate(const RangeRate& reference,  // Ṗ_j
-                    const RangeRate& target);   // Ṗ_i
-
-  // h_i(v)
-  double operator()(const Vector3& velocity,                       // v
-                    OptionalJacobian<1, 3> Hvelocity = {}) const;  // ∂h_i/∂v = (a_j − a_i)ᵀ
-};
-```
-
-Construct one reference `RangeRate` at nominal position $p_0$ and reuse it across all targets at that epoch; the constructor simply differences the cached affine coefficients.
-Convert each raw Doppler shift with its own wavelength before subtraction.
-Note that for independent inputs the difference has variance $\sigma_i^2+\sigma_j^2$, and the independent batch does not model correlations induced by reusing a noisy reference (whereas Section 4.2 models shared-reference covariance jointly for code and phase).
+For `SingleDifferenceDopplerFactor` and its `Arm` variant, call
+`add(rangeRate, measured, sigma)` once per satellite. Convert each Doppler
+shift using its own wavelength and supply its own standard deviation in m/s.
+The `DoubleDifference` mode uses the first row as reference and
+accounts for the covariance shared by the differences. For Doppler this is
+one satellite difference, with no base receiver required.
+The default `Projection` mode removes the common receiver drift after whitening
+without choosing a reference satellite. A single observation contributes no velocity information.
+Both modes retain the individual satellite clock corrections.
 
 ## 3. Observations
 
@@ -286,7 +304,7 @@ class Epoch {
 
 In C++, Python, and MATLAB, pass any per-row keys first, followed by `model`, `measured`, and optional `sigma` (default `1.0`) to `factor.add(...)`.
 Python and MATLAB expose the concrete models under `gtsam.gnss`, where each model defines its own constructor defaults.
-Every row evaluates the residual $r=h(x)-z$ via `operator()` in the units listed below; for `InterSatRangeRate`, pass $z_j-z_i$ and the standard deviation of that difference (Section 2.3).
+Every row evaluates the residual $r=h(x)-z$ via `operator()` in the units listed below.
 
 | Receiver measurement | Input units | Stored value $z$ | Units of $z$, $\sigma$ and $r$ |
 | --- | --- | --- | --- |
@@ -353,6 +371,8 @@ By contrast, the `ReceiverDifference` epoch adds $c\Delta b$ directly to each si
 
 `ClockEliminatingMeasurementFactor` extends the shared raw row evaluator with the clock-elimination mode, reference covariance, projection weights, and residual/Jacobian transforms.
 Both `DoubleDifference*` and `SatelliteDifference*` reuse this layer for code and phase, defaulting to `ClockElimination::DoubleDifference` with `ClockElimination::Projection` also supported.
+[Single-difference Doppler](SingleDifferenceDopplerFactors.ipynb) uses the same layer to eliminate receiver clock drift.
+Both Doppler variants default to projection. Call `add(rangeRate, measured, sigma)` once per satellite, with the measured rate and sigma in m/s.
 
 ```cpp
 enum class ClockElimination { DoubleDifference, Projection };
@@ -503,7 +523,7 @@ In Section 6, the table omits the `Factor` and `FactorArm` suffixes; start with 
 | [`UndifferencedPseudorange`](../../PseudorangeFactor.h) | Batched | `AtmosphericPseudorange` | $b_r,Z,I$ | `Point3` | `Pose3` |
 | [`UndifferencedCarrierPhase`](../../CarrierPhaseFactor.h) | Batched | `AtmosphericCarrierPhase` | $b_r,Z,I,N$ | `Point3` | `Pose3` |
 | [`Doppler`](../../DopplerFactor.h) | Batched | `RangeRate` | $b_{k-1},b_k$ | `Vector3` | `Pose3`, `Vector3` |
-| [`SingleDifferenceDoppler`](../../DopplerFactor.h) | Batched | `InterSatRangeRate` | None | `Vector3` | `Pose3`, `Vector3` |
+| [`SingleDifferenceDoppler`](../../DopplerFactor.h) | Batched | `RangeRate` | Eliminated | `Vector3` | `Pose3`, `Vector3` |
 | [`DoubleDifferencePseudorange`](../../PseudorangeFactor.h) | Batched | `DifferencedPseudorange` | None | `Point3` | `Pose3` |
 | [`DoubleDifferenceCarrierPhase`](../../CarrierPhaseFactor.h) | Batched | `DifferencedCarrierPhase` | $\Delta N_s$ | `Point3` | `Pose3` |
 | [`ReceiverDifferencePseudorange`](../../PseudorangeFactor.h) | Batched | `DifferencedPseudorange` | $\Delta b$ | `Point3` | `Pose3` |

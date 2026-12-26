@@ -25,6 +25,7 @@
 #include <gtsam/base/serializationTestHelpers.h>
 #include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/navigation/AHRSFactor.h>
+#include <gtsam/navigation/BodyVelocityFactor.h>
 #include <gtsam/navigation/CarrierPhaseFactor.h>
 #include <gtsam/navigation/CombinedImuFactor.h>
 #include <gtsam/navigation/CombinedImuFactorWithGravity.h>
@@ -36,6 +37,8 @@
 #include <gtsam/navigation/ImuFactorWithGravity.h>
 #include <gtsam/navigation/NhcFactor.h>
 #include <gtsam/navigation/PseudorangeFactor.h>
+#include <gtsam/navigation/TwoStateClockFactor.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
 
 #include <fstream>
 #include <sstream>
@@ -68,6 +71,9 @@ BOOST_CLASS_EXPORT_GUID(PreintegratedCombinedMeasurementsG,
                         "gtsam_PreintegratedCombinedMeasurementsG")
 BOOST_CLASS_EXPORT_GUID(GalileanCombinedImuFactor,
                         "gtsam_GalileanCombinedImuFactor")
+BOOST_CLASS_EXPORT_GUID(TwoStateClockFactor, "gtsam_TwoStateClockFactor")
+BOOST_CLASS_EXPORT_GUID(TwoStateClockFactorScalar,
+                        "gtsam_TwoStateClockFactorScalar")
 
 /* ************************************************************************* */
 #ifdef GTSAM_ALLOW_DEPRECATED_SINCE_V43
@@ -1078,6 +1084,31 @@ TEST(NhcFactorCalib, Serialization) {
 }
 
 /* ************************************************************************* */
+// All fields survive a round-trip, also with tiny precisions for unmeasured
+// components. Text and XML archives cannot restore those of zero precision.
+TEST(BodyVelocityFactor, Serialization) {
+  const BodyVelocityFactor factor(
+      0, 1, Vector3{9.5, 0.0, 0.0},
+      noiseModel::Diagonal::Precisions(Vector3{100.0, 1e-12, 1e-12}),
+      Vector3{0.01, -0.02, 0.3},
+      Pose3(Rot3::RzRyRx(0.1, -0.2, 0.3), Point3(1.2, 0.0, -0.4)));
+  EXPECT(equalsObj(factor));
+  EXPECT(equalsXML(factor));
+  EXPECT(equalsBinary(factor));
+}
+
+/* ************************************************************************* */
+// The measurement and angular velocity survive a round-trip.
+TEST(BodyVelocityFactorCalib, Serialization) {
+  const BodyVelocityFactorCalib factor(0, 1, 2, 3, Vector3{9.5, 0.2, -0.4},
+                                       noiseModel::Isotropic::Sigma(3, 0.1),
+                                       Vector3{0.01, -0.02, 0.3});
+  EXPECT(equalsObj(factor));
+  EXPECT(equalsXML(factor));
+  EXPECT(equalsBinary(factor));
+}
+
+/* ************************************************************************* */
 // Round-trips batched PseudorangeFactor and PseudorangeFactorArm with Huber.
 TEST(PseudorangeFactor, BatchedSerialization) {
   const auto huber = noiseModel::mEstimator::Huber::Create(1.345);
@@ -1163,16 +1194,12 @@ TEST(SingleDifferenceDopplerFactor, BatchedSerialization) {
   const Point3 rcvPos(-3.9e6, 3.3e6, 3.7e6);
   const Point3 satRefPos(-5.8e6, -2.2e7, -1.2e7);
   const Point3 satRefVel(-1300.0, 2500.0, 900.0);
-  SingleDifferenceDopplerFactor f(0, huber);
-  const gnss::RangeRate reference(satRefPos, satRefVel, rcvPos, 0.8e-9);
-  const double refRate = 1400 * 0.19029367;
-  f.add({reference,
-         {Point3(-1.5e7, 2e7, 1e7), Point3(-1200, 2400, 800), rcvPos, 1.2e-9}},
-        refRate - 1200 * 0.19029367, 0.05);
-  f.add({reference,
-         {Point3(-2.1e7, 1.1e7, 1.4e7), Point3(1800, -900, 1500), rcvPos,
-          -0.8e-9}},
-        refRate - (-850 * 0.25482805), std::hypot(0.08, 0.03));
+  SingleDifferenceDopplerFactor f(0, ClockElimination::DoubleDifference, huber);
+  f.add({satRefPos, satRefVel, rcvPos, 0.8e-9}, 1400 * 0.19029367, 0.03);
+  f.add({Point3(-1.5e7, 2e7, 1e7), Point3(-1200, 2400, 800), rcvPos, 1.2e-9},
+        1200 * 0.19029367, 0.04);
+  f.add({Point3(-2.1e7, 1.1e7, 1.4e7), Point3(1800, -900, 1500), rcvPos,
+         -0.8e-9}, -850 * 0.25482805, 0.08);
   EXPECT(equalsObj(f));
   EXPECT(equalsXML(f));
   EXPECT(equalsBinary(f));
@@ -1182,7 +1209,7 @@ TEST(SingleDifferenceDopplerFactor, BatchedSerialization) {
       0, 1,
       gnss::LeverArm(Point3(0.2, -0.1, 0.5), Point3(0.05, -0.02, 0.1),
                      ecef_T_nav),
-      huber);
+      ClockElimination::Projection, huber);
   for (size_t i = 0; i < f.epoch().size(); ++i)
     fArm.add(f.epoch().model(i), f.epoch().measured(i), f.epoch().sigma(i));
   EXPECT(equalsObj(fArm));
@@ -1206,6 +1233,28 @@ TEST(DifferentialPseudorangeFactor, DeserializeEmptyIntoNonEmpty) {
   loaded.add(2, model, 2.5e7, 0.5);
   EXPECT_LONGS_EQUAL(1, loaded.epoch().size());
   EXPECT_LONGS_EQUAL(3, loaded.size());
+}
+
+/* ************************************************************************* */
+// Round-trips vector and scalar two-state clock factors across archives and in
+// a polymorphic NonlinearFactorGraph.
+TEST(TwoStateClockFactor, Serialization) {
+  const auto vectorFactor =
+      TwoStateClockFactor::FromAllan(0, 1, 1.5, 2e-19, 1e-20);
+  const TwoStateClockFactorScalar scalarFactor(2, 3, 4, 5, 2.0, 1e-19, 4e-19);
+  EXPECT(equalsObj(vectorFactor));
+  EXPECT(equalsXML(vectorFactor));
+  EXPECT(equalsBinary(vectorFactor));
+  EXPECT(equalsObj(scalarFactor));
+  EXPECT(equalsXML(scalarFactor));
+  EXPECT(equalsBinary(scalarFactor));
+
+  NonlinearFactorGraph graph;
+  graph.add(vectorFactor);
+  graph.add(scalarFactor);
+  EXPECT(equalsObj(graph));
+  EXPECT(equalsXML(graph));
+  EXPECT(equalsBinary(graph));
 }
 
 /* ************************************************************************* */

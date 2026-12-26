@@ -104,6 +104,41 @@ virtual class GPSFactor2ArmCalib : gtsam::NoiseModelFactor{
 
 #include <gtsam/navigation/GnssCommon.h>
 #include <gtsam/navigation/GnssEpoch.h>
+#include <gtsam/navigation/TwoStateClockFactor.h>
+
+virtual class TwoStateClockFactor : gtsam::NoiseModelFactor {
+  TwoStateClockFactor(gtsam::Key previousClockKey, gtsam::Key currentClockKey,
+                     double deltaTime, const gtsam::noiseModel::Base* model);
+  TwoStateClockFactor(gtsam::Key previousClockKey, gtsam::Key currentClockKey,
+                     double deltaTime, double biasSpectralDensity,
+                     double driftSpectralDensity);
+  static gtsam::TwoStateClockFactor FromAllan(
+      gtsam::Key previousClockKey, gtsam::Key currentClockKey, double deltaTime,
+      double whiteFrequencyCoefficient, double randomWalkFrequencyCoefficient);
+  double dt() const;
+  gtsam::Vector evaluateError(const gtsam::Vector2& previousClock,
+                              const gtsam::Vector2& currentClock) const;
+  void serialize() const;
+};
+
+virtual class TwoStateClockFactorScalar : gtsam::NoiseModelFactor {
+  TwoStateClockFactorScalar(gtsam::Key previousBiasKey, gtsam::Key previousDriftKey,
+                           gtsam::Key currentBiasKey, gtsam::Key currentDriftKey,
+                           double deltaTime, const gtsam::noiseModel::Base* model);
+  TwoStateClockFactorScalar(gtsam::Key previousBiasKey, gtsam::Key previousDriftKey,
+                           gtsam::Key currentBiasKey, gtsam::Key currentDriftKey,
+                           double deltaTime, double biasSpectralDensity,
+                           double driftSpectralDensity);
+  static gtsam::TwoStateClockFactorScalar FromAllan(
+      gtsam::Key previousBiasKey, gtsam::Key previousDriftKey,
+      gtsam::Key currentBiasKey, gtsam::Key currentDriftKey, double deltaTime,
+      double whiteFrequencyCoefficient, double randomWalkFrequencyCoefficient);
+  double dt() const;
+  gtsam::Vector evaluateError(const double& previousBias, const double& previousDrift,
+                              const double& currentBias, const double& currentDrift) const;
+  void serialize() const;
+};
+
 enum class ClockElimination { DoubleDifference, Projection };
 namespace gnss {
 gtsam::Point3 ecefFromLla(double latitudeDeg, double longitudeDeg, double height = 0.0);
@@ -145,6 +180,20 @@ class Pseudorange {
 };
 class CarrierPhase {
   CarrierPhase(double wavelength, const gtsam::Point3& satellitePosition, double satelliteClockBias = 0.0);
+  template <S = {gtsam::gnss::CdmaSignal::GpsL1, gtsam::gnss::CdmaSignal::GpsL2,
+                 gtsam::gnss::CdmaSignal::GpsL5, gtsam::gnss::CdmaSignal::GalileoE1,
+                 gtsam::gnss::CdmaSignal::GalileoE5a, gtsam::gnss::CdmaSignal::GalileoE5b,
+                 gtsam::gnss::CdmaSignal::GalileoE5, gtsam::gnss::CdmaSignal::GalileoE6,
+                 gtsam::gnss::CdmaSignal::BeidouB1I, gtsam::gnss::CdmaSignal::BeidouB1C,
+                 gtsam::gnss::CdmaSignal::BeidouB2a, gtsam::gnss::CdmaSignal::BeidouB2b,
+                 gtsam::gnss::CdmaSignal::BeidouB3I, gtsam::gnss::CdmaSignal::QzssL1,
+                 gtsam::gnss::CdmaSignal::QzssL2, gtsam::gnss::CdmaSignal::QzssL5}>
+  static gtsam::gnss::CarrierPhase With(
+      const gtsam::Point3& satellitePosition, double satelliteClockBias = 0.0);
+  template <S = {gtsam::gnss::FdmaSignal::GlonassG1, gtsam::gnss::FdmaSignal::GlonassG2}>
+  static gtsam::gnss::CarrierPhase With(
+      int channel, const gtsam::Point3& satellitePosition, double satelliteClockBias = 0.0);
+  const double wavelength;
 };
 class DifferencedPseudorange {
   DifferencedPseudorange(const gtsam::Point3& basePosition, const gtsam::Point3& satelliteAtBase,
@@ -153,11 +202,6 @@ class DifferencedPseudorange {
 class RangeRate {
   RangeRate(const gtsam::Point3& satellitePosition, const gtsam::Vector3& satelliteVelocity,
             const gtsam::Point3& receiverPosition, double satelliteClockDrift = 0.0);
-};
-
-class InterSatRangeRate {
-  InterSatRangeRate(const gtsam::gnss::RangeRate& reference,
-                    const gtsam::gnss::RangeRate& target);
 };
 
 class AtmosphericPseudorange {
@@ -174,13 +218,29 @@ class DifferencedCarrierPhase {
   DifferencedCarrierPhase(double wavelength, const gtsam::Point3& basePosition,
                           const gtsam::Point3& satelliteAtBase,
                           const gtsam::Point3& satelliteAtRover);
+  template <S = {gtsam::gnss::CdmaSignal::GpsL1, gtsam::gnss::CdmaSignal::GpsL2,
+                 gtsam::gnss::CdmaSignal::GpsL5, gtsam::gnss::CdmaSignal::GalileoE1,
+                 gtsam::gnss::CdmaSignal::GalileoE5a, gtsam::gnss::CdmaSignal::GalileoE5b,
+                 gtsam::gnss::CdmaSignal::GalileoE5, gtsam::gnss::CdmaSignal::GalileoE6,
+                 gtsam::gnss::CdmaSignal::BeidouB1I, gtsam::gnss::CdmaSignal::BeidouB1C,
+                 gtsam::gnss::CdmaSignal::BeidouB2a, gtsam::gnss::CdmaSignal::BeidouB2b,
+                 gtsam::gnss::CdmaSignal::BeidouB3I, gtsam::gnss::CdmaSignal::QzssL1,
+                 gtsam::gnss::CdmaSignal::QzssL2, gtsam::gnss::CdmaSignal::QzssL5}>
+  static gtsam::gnss::DifferencedCarrierPhase With(
+      const gtsam::Point3& basePosition, const gtsam::Point3& satelliteAtBase,
+      const gtsam::Point3& satelliteAtRover);
+  template <S = {gtsam::gnss::FdmaSignal::GlonassG1, gtsam::gnss::FdmaSignal::GlonassG2}>
+  static gtsam::gnss::DifferencedCarrierPhase With(
+      int channel, const gtsam::Point3& basePosition, const gtsam::Point3& satelliteAtBase,
+      const gtsam::Point3& satelliteAtRover);
+  const double wavelength;
 };
 
 // Read-only access to the observations stored by each factor.
 template<Model = {gtsam::gnss::Pseudorange, gtsam::gnss::CarrierPhase,
                   gtsam::gnss::DifferencedPseudorange, gtsam::gnss::DifferencedCarrierPhase,
                   gtsam::gnss::AtmosphericPseudorange, gtsam::gnss::AtmosphericCarrierPhase,
-                  gtsam::gnss::RangeRate, gtsam::gnss::InterSatRangeRate}>
+                  gtsam::gnss::RangeRate}>
 class Epoch {
   size_t size() const;
   bool empty() const;
@@ -511,25 +571,12 @@ virtual class DopplerFactorArm : gtsam::NoiseModelFactor {
 virtual class SingleDifferenceDopplerFactor : gtsam::NoiseModelFactor {
   SingleDifferenceDopplerFactor(
       gtsam::Key velocityKey,
+      gtsam::ClockElimination mode = gtsam::ClockElimination::Projection,
       const gtsam::noiseModel::mEstimator::Base* robust = nullptr);
-@GNSS_LEGACY_BEGIN@
-  SingleDifferenceDopplerFactor(
-      gtsam::Key velocityKey, double measuredDopplerRef,
-      double measuredDopplerTarget, double wavelengthRef,
-      double wavelengthTarget,
-      const gtsam::Point3& satellitePosRef,
-      const gtsam::Point3& satelliteVelRef,
-      const gtsam::Point3& satellitePosTarget,
-      const gtsam::Point3& satelliteVelTarget,
-      const gtsam::Point3& receiverPosition,
-      double satelliteClkDriftRef, double satelliteClkDriftTarget,
-      const gtsam::noiseModel::Base* model);
-  double offset() const;
-  const gtsam::Point3& velocityCoefficient() const;
-@GNSS_LEGACY_END@
+  gtsam::ClockElimination clockElimination() const;
 
-  void add(const gtsam::gnss::InterSatRangeRate& model, double measured, double sigma = 1.0);
-  const gtsam::gnss::Epoch<gtsam::gnss::InterSatRangeRate>& epoch() const;
+  void add(const gtsam::gnss::RangeRate& model, double measured, double sigma = 1.0);
+  const gtsam::gnss::Epoch<gtsam::gnss::RangeRate>& epoch() const;
   @pybind_lambda
   gtsam::noiseModel::mEstimator::Base* robust() const;
 
@@ -540,25 +587,12 @@ virtual class SingleDifferenceDopplerFactorArm : gtsam::NoiseModelFactor {
   SingleDifferenceDopplerFactorArm(
       gtsam::Key poseKey, gtsam::Key velocityKey,
       const gtsam::gnss::LeverArm& arm,
+      gtsam::ClockElimination mode = gtsam::ClockElimination::Projection,
       const gtsam::noiseModel::mEstimator::Base* robust = nullptr);
-@GNSS_LEGACY_BEGIN@
-  SingleDifferenceDopplerFactorArm(
-      gtsam::Key poseKey, gtsam::Key velocityKey, double measuredDopplerRef,
-      double measuredDopplerTarget, double wavelengthRef,
-      double wavelengthTarget,
-      const gtsam::Point3& satellitePosRef,
-      const gtsam::Point3& satelliteVelRef,
-      const gtsam::Point3& satellitePosTarget,
-      const gtsam::Point3& satelliteVelTarget,
-      const gtsam::Point3& receiverPosition, const gtsam::gnss::LeverArm& arm,
-      double satelliteClkDriftRef, double satelliteClkDriftTarget,
-       const gtsam::noiseModel::Base* model);
-  double offset() const;
-  const gtsam::Point3& velocityCoefficient() const;
-@GNSS_LEGACY_END@
+  gtsam::ClockElimination clockElimination() const;
 
-  void add(const gtsam::gnss::InterSatRangeRate& model, double measured, double sigma = 1.0);
-  const gtsam::gnss::Epoch<gtsam::gnss::InterSatRangeRate>& epoch() const;
+  void add(const gtsam::gnss::RangeRate& model, double measured, double sigma = 1.0);
+  const gtsam::gnss::Epoch<gtsam::gnss::RangeRate>& epoch() const;
   @pybind_lambda
   gtsam::noiseModel::mEstimator::Base* robust() const;
 

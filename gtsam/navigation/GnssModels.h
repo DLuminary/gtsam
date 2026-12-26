@@ -90,6 +90,82 @@ inline double checkedWavelength(double wavelength) {
   return wavelength;
 }
 
+/// Code-division multiple access signals share a frequency across satellites.
+enum class CdmaSignal {
+  GpsL1,
+  GpsL2,
+  GpsL5,
+  GalileoE1,
+  GalileoE5a,
+  GalileoE5b,
+  GalileoE5,  ///< Combined E5a and E5b.
+  GalileoE6,
+  BeidouB1I,
+  BeidouB1C,
+  BeidouB2a,
+  BeidouB2b,  ///< Also for B2I.
+  BeidouB3I,
+  QzssL1,
+  QzssL2,
+  QzssL5
+};
+
+/// Frequency-division multiple access signals require a satellite channel.
+enum class FdmaSignal { GlonassG1, GlonassG2 };
+
+/// Return the carrier frequency of a CDMA signal in Hz.
+constexpr double frequency(CdmaSignal signal) {
+  switch (signal) {
+    case CdmaSignal::GpsL1:
+    case CdmaSignal::GalileoE1:
+    case CdmaSignal::BeidouB1C:
+    case CdmaSignal::QzssL1:
+      return 1575.42e6;
+    case CdmaSignal::GpsL2:
+    case CdmaSignal::QzssL2:
+      return 1227.60e6;
+    case CdmaSignal::GpsL5:
+    case CdmaSignal::GalileoE5a:
+    case CdmaSignal::BeidouB2a:
+    case CdmaSignal::QzssL5:
+      return 1176.45e6;
+    case CdmaSignal::GalileoE5b:
+    case CdmaSignal::BeidouB2b:
+      return 1207.14e6;
+    case CdmaSignal::GalileoE5:
+      return 1191.795e6;
+    case CdmaSignal::GalileoE6:
+      return 1278.75e6;
+    case CdmaSignal::BeidouB1I:
+      return 1561.098e6;
+    case CdmaSignal::BeidouB3I:
+      return 1268.52e6;
+  }
+  throw std::invalid_argument("Unknown GNSS CDMA signal");
+}
+
+/**
+ * Return the GLONASS carrier frequency in Hz for a signed channel.
+ *
+ * @param signal GLONASS G1 or G2.
+ * @param channel Signed frequency channel from -7 to 6, distinct from the
+ * satellite slot number. Some receivers report the channel plus 7 or 8.
+ * For older satellites using higher channels, pass the wavelength directly.
+ * @throws std::invalid_argument for an invalid signal or channel.
+ */
+inline double frequency(FdmaSignal signal, int channel) {
+  if (channel < -7 || channel > 6) {
+    throw std::invalid_argument("GLONASS channel must be between -7 and 6");
+  }
+  switch (signal) {
+    case FdmaSignal::GlonassG1:
+      return 1602.0e6 + 562.5e3 * channel;
+    case FdmaSignal::GlonassG2:
+      return 1246.0e6 + 437.5e3 * channel;
+  }
+  throw std::invalid_argument("Unknown GNSS FDMA signal");
+}
+
 namespace detail {
 
 /// Fixed satellite geometry and clock shared by range and phase predictions.
@@ -146,11 +222,75 @@ struct CarrierPhase {
 
   CarrierPhase() = default;
 
-  /// Fix satellite geometry, clock bias in seconds and wavelength in m/cycle.
+  /**
+   * Construct a carrier phase model with a known wavelength.
+   *
+   * @param wavelength Finite, positive wavelength in meters per cycle.
+   * @param satellitePosition Satellite position (ECEF, m).
+   * @param satelliteClockBias Satellite clock bias (s).
+   * @throws std::invalid_argument for a nonpositive or nonfinite wavelength.
+   */
   CarrierPhase(double wavelength, const Point3& satellitePosition,
                double satelliteClockBias = 0.0)
       : range(satellitePosition, satelliteClockBias),
         wavelength(checkedWavelength(wavelength)) {}
+
+  /**
+   * Construct a phase model for a CDMA signal.
+   *
+   * @param signal Carrier signal, for example `CdmaSignal::GpsL1`.
+   * @param satellitePosition Satellite position (ECEF, m).
+   * @param satelliteClockBias Satellite clock bias (s).
+   * @throws std::invalid_argument for an unknown signal.
+   */
+  CarrierPhase(CdmaSignal signal, const Point3& satellitePosition,
+               double satelliteClockBias = 0.0)
+      : CarrierPhase(C_LIGHT / frequency(signal), satellitePosition,
+                     satelliteClockBias) {}
+
+  /**
+   * Construct a phase model for a GLONASS frequency channel.
+   *
+   * @param signal GLONASS G1 or G2.
+   * @param channel Signed frequency channel from -7 to 6, distinct from the
+   * satellite slot number.
+   * @param satellitePosition Satellite position (ECEF, m).
+   * @param satelliteClockBias Satellite clock bias (s).
+   * @throws std::invalid_argument for an invalid signal or channel.
+   */
+  CarrierPhase(FdmaSignal signal, int channel, const Point3& satellitePosition,
+               double satelliteClockBias = 0.0)
+      : CarrierPhase(C_LIGHT / frequency(signal, channel), satellitePosition,
+                     satelliteClockBias) {}
+
+  /**
+   * Construct a carrier phase model for a CDMA signal, for example
+   * WithGpsL1 in Python and MATLAB.
+   *
+   * @param satellitePosition Satellite position (ECEF, m).
+   * @param satelliteClockBias Satellite clock bias (s), defaulting to zero.
+   */
+  template <CdmaSignal S>
+  static CarrierPhase With(const Point3& satellitePosition,
+                           double satelliteClockBias = 0.0) {
+    return {S, satellitePosition, satelliteClockBias};
+  }
+
+  /**
+   * Construct a carrier phase model for a GLONASS FDMA signal, for example
+   * WithGlonassG1 in Python and MATLAB.
+   *
+   * @param channel Signed frequency channel from -7 to 6, distinct from the
+   * satellite slot number.
+   * @param satellitePosition Satellite position (ECEF, m).
+   * @param satelliteClockBias Satellite clock bias (s), defaulting to zero.
+   * @throws std::invalid_argument if the channel is outside [-7, 6].
+   */
+  template <FdmaSignal S>
+  static CarrierPhase With(int channel, const Point3& satellitePosition,
+                           double satelliteClockBias = 0.0) {
+    return {S, channel, satellitePosition, satelliteClockBias};
+  }
 
   double operator()(const Point3& position, double clockBias, double ambiguity,
                     OptionalJacobian<1, 3> Hposition = {},
@@ -290,31 +430,6 @@ struct RangeRate {
   }
 };
 
-/// Range-rate difference between satellites (reference minus target).
-struct InterSatRangeRate {
-  Vector3 velocityGradient = Vector3::Zero();
-  double satelliteRate = 0.0;
-
-  InterSatRangeRate() = default;
-
-  /// Difference rates evaluated at the same nominal receiver position.
-  InterSatRangeRate(const RangeRate& reference, const RangeRate& target)
-      : velocityGradient(reference.velocityGradient - target.velocityGradient),
-        satelliteRate(reference.satelliteRate - target.satelliteRate) {}
-
-  double operator()(const Vector3& velocity,
-                    OptionalJacobian<1, 3> Hvelocity = {}) const {
-    if (Hvelocity) *Hvelocity = velocityGradient.transpose();
-    return satelliteRate + velocityGradient.dot(velocity);
-  }
-
-  bool equals(const InterSatRangeRate& other, double tol = 1e-9) const {
-    return traits<Vector3>::Equals(velocityGradient, other.velocityGradient,
-                                   tol) &&
-           traits<double>::Equals(satelliteRate, other.satelliteRate, tol);
-  }
-};
-
 namespace detail {
 
 /// Fixed rover satellite position and cached base-side geometric range.
@@ -361,12 +476,88 @@ struct DifferencedCarrierPhase {
   double wavelength = 1.0;
 
   DifferencedCarrierPhase() = default;
-  /// Fix the signal wavelength, base position and satellite positions.
+
+  /**
+   * Construct a rover-minus-base phase model with a known wavelength.
+   *
+   * @param wavelength Finite, positive wavelength in meters per cycle.
+   * @param basePosition Base antenna position (ECEF, m).
+   * @param satelliteAtBase Satellite position for the base (ECEF, m).
+   * @param satelliteAtRover Satellite position for the rover (ECEF, m).
+   * @throws std::invalid_argument for a nonpositive or nonfinite wavelength.
+   */
   DifferencedCarrierPhase(double wavelength, const Point3& basePosition,
                           const Point3& satelliteAtBase,
                           const Point3& satelliteAtRover)
       : range(basePosition, satelliteAtBase, satelliteAtRover),
         wavelength(checkedWavelength(wavelength)) {}
+
+  /**
+   * Construct a rover-minus-base phase model for a CDMA signal.
+   *
+   * @param signal Carrier signal, for example `CdmaSignal::GpsL1`.
+   * @param basePosition Base antenna position (ECEF, m).
+   * @param satelliteAtBase Satellite position for the base (ECEF, m).
+   * @param satelliteAtRover Satellite position for the rover (ECEF, m).
+   * @throws std::invalid_argument for an unknown signal.
+   */
+  DifferencedCarrierPhase(CdmaSignal signal, const Point3& basePosition,
+                          const Point3& satelliteAtBase,
+                          const Point3& satelliteAtRover)
+      : DifferencedCarrierPhase(C_LIGHT / frequency(signal), basePosition,
+                                satelliteAtBase, satelliteAtRover) {}
+
+  /**
+   * Construct a rover-minus-base phase model for a GLONASS frequency channel.
+   *
+   * @param signal GLONASS G1 or G2.
+   * @param channel Signed frequency channel from -7 to 6, distinct from the
+   * satellite slot number.
+   * @param basePosition Base antenna position (ECEF, m).
+   * @param satelliteAtBase Satellite position for the base (ECEF, m).
+   * @param satelliteAtRover Satellite position for the rover (ECEF, m).
+   * @throws std::invalid_argument for an invalid signal or channel.
+   */
+  DifferencedCarrierPhase(FdmaSignal signal, int channel,
+                          const Point3& basePosition,
+                          const Point3& satelliteAtBase,
+                          const Point3& satelliteAtRover)
+      : DifferencedCarrierPhase(C_LIGHT / frequency(signal, channel),
+                                basePosition, satelliteAtBase,
+                                satelliteAtRover) {}
+
+  /**
+   * Construct a rover-minus-base phase model for a CDMA signal, for example
+   * WithGpsL1 in Python and MATLAB.
+   *
+   * @param basePosition Base antenna position (ECEF, m).
+   * @param satelliteAtBase Satellite position for the base (ECEF, m).
+   * @param satelliteAtRover Satellite position for the rover (ECEF, m).
+   */
+  template <CdmaSignal S>
+  static DifferencedCarrierPhase With(const Point3& basePosition,
+                                      const Point3& satelliteAtBase,
+                                      const Point3& satelliteAtRover) {
+    return {S, basePosition, satelliteAtBase, satelliteAtRover};
+  }
+
+  /**
+   * Construct a rover-minus-base phase model for a GLONASS FDMA signal, for
+   * example WithGlonassG1 in Python and MATLAB.
+   *
+   * @param channel Signed frequency channel from -7 to 6, distinct from the
+   * satellite slot number.
+   * @param basePosition Base antenna position (ECEF, m).
+   * @param satelliteAtBase Satellite position for the base (ECEF, m).
+   * @param satelliteAtRover Satellite position for the rover (ECEF, m).
+   * @throws std::invalid_argument if the channel is outside [-7, 6].
+   */
+  template <FdmaSignal S>
+  static DifferencedCarrierPhase With(int channel, const Point3& basePosition,
+                                      const Point3& satelliteAtBase,
+                                      const Point3& satelliteAtRover) {
+    return {S, channel, basePosition, satelliteAtBase, satelliteAtRover};
+  }
 
   double operator()(const Point3& position, double cycles,
                     OptionalJacobian<1, 3> Hposition = {},
@@ -452,13 +643,6 @@ void serialize(Archive& ar, RangeRate& model, unsigned int) {
   ar& make_nvp("lineOfSight", model.lineOfSight);
 }
 
-/// Store only the two differenced range-rate coefficients.
-template <class Archive>
-void serialize(Archive& ar, InterSatRangeRate& model, unsigned int) {
-  using boost::serialization::make_nvp;
-  ar& make_nvp("velocityGradient", model.velocityGradient);
-  ar& make_nvp("satelliteRate", model.satelliteRate);
-}
 #endif
 
 }  // namespace gtsam::gnss
