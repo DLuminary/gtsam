@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <type_traits>
@@ -36,16 +37,32 @@
 
 namespace gtsam::gnss {
 
+/// Stands for an optional observation key that add() left out.
+inline constexpr Key omittedKey = std::numeric_limits<Key>::max();
+
 /// Default traits and hooks for a MeasurementFactor policy.
 ///
-/// Each policy predicts a row from the antenna state and scalar variables.
-/// sharedValues() returns the shared input and its derivative coefficients.
-/// Doppler and PPP supply their own shared inputs. PPP also updates the wet
-/// delay derivative for each satellite through sharedDerivatives().
+/// Each policy predicts a row from the antenna state, the shared scalars and
+/// the variables of the observation. sharedValues() returns the shared input
+/// and its derivative coefficients. Doppler and PPP supply their own shared
+/// inputs. PPP also updates the wet delay derivative for each satellite through
+/// sharedDerivatives().
 template <class Model, size_t RowKeys = 0>
 struct EpochPolicyBase {
   static constexpr size_t rowKeyCount = RowKeys;
   static constexpr bool rowDependentSharedJacobian = false;
+
+  /// Length of the ECEF antenna state. Six holds position, then velocity.
+  static constexpr int antennaDimension = 3;
+
+  /// Number of trailing observation keys that add() may leave out. The variable
+  /// of such a key is zero.
+  static constexpr size_t optionalKeyCount = 0;
+
+  /// Variables of one observation in key order, and their derivatives. A policy
+  /// with a vector among them replaces both types with a tuple.
+  using RowValues = std::array<double, RowKeys>;
+  using RowDerivatives = std::array<Matrix1, RowKeys>;
 
   /// Label for custom policies without named observation keys.
   static constexpr const char* rowKeyName(size_t) { return "key"; }
@@ -71,11 +88,18 @@ struct EpochPolicy;
 
 /// Each role has its own range in the factor's keys, in model argument order.
 /// Row slots are relative to that range so adding a correction never shifts
-/// an existing observation's ambiguity slot.
-template <size_t Count>
+/// an existing observation's ambiguity slot. The last OptionalCount roles
+/// accept omittedKey, which takes no slot.
+template <size_t Count, size_t OptionalCount = 0>
 class BatchKeySlots {
+  static constexpr size_t omittedSlot = std::numeric_limits<size_t>::max();
+
   std::vector<std::array<size_t, Count>> slots_;
   std::array<size_t, Count> counts_{};
+
+  static constexpr bool isOptional(size_t role) {
+    return role + OptionalCount >= Count;
+  }
 
   size_t offset(size_t shared, size_t role) const {
     for (size_t i = 0; i < role; ++i) shared += counts_[i];
@@ -90,6 +114,10 @@ class BatchKeySlots {
     size_t added = 0;
     for (size_t role = 0; role < Count; ++role) {
       const auto key = rowKeys[role];
+      if (isOptional(role) && key == omittedKey) {
+        slots[role] = omittedSlot;
+        continue;
+      }
       const auto it = std::find(keys.begin(), keys.end(), key);
       if (it == keys.end()) {
         if (std::find(rowKeys.begin(), rowKeys.begin() + role, key) !=
@@ -118,8 +146,20 @@ class BatchKeySlots {
     }
   }
 
+  /// Whether an observation has a key in this role.
+  bool has(size_t row, size_t role) const {
+    return !isOptional(role) || slots_[row][role] != omittedSlot;
+  }
+
   size_t column(size_t shared, size_t row, size_t role) const {
     return offset(shared, role) + slots_[row][role];
+  }
+
+  /// Role of a key, given its position after the shared keys.
+  size_t role(size_t index) const {
+    size_t result = 0;
+    while (index >= counts_[result]) index -= counts_[result++];
+    return result;
   }
 
   bool operator==(const BatchKeySlots& other) const {
@@ -128,7 +168,13 @@ class BatchKeySlots {
 };
 
 template <>
-class BatchKeySlots<0> {};
+class BatchKeySlots<0, 0> {};
+
+/// Dimensions of the types in a tuple or an array.
+template <class Variables, size_t... I>
+constexpr std::array<int, sizeof...(I)> dimensions(std::index_sequence<I...>) {
+  return {traits<std::tuple_element_t<I, Variables>>::dimension...};
+}
 
 /// Keep one independent residual for each satellite in an epoch.
 struct IndependentRows {
@@ -196,7 +242,8 @@ template <class Model, class Policy, class Rows, class... States,
           class... SharedScalars>
 class MeasurementFactor<Model, std::tuple<States...>,
                         std::tuple<SharedScalars...>, Policy, Rows>
-    : public NoiseModelFactor, private BatchKeySlots<Policy::rowKeyCount> {
+    : public NoiseModelFactor,
+      private BatchKeySlots<Policy::rowKeyCount, Policy::optionalKeyCount> {
  protected:
   using Base = NoiseModelFactor;
   using Robust = noiseModel::mEstimator::Base::shared_ptr;
@@ -213,8 +260,12 @@ class MeasurementFactor<Model, std::tuple<States...>,
   }();
 
   static constexpr size_t rowKeyCount = Policy::rowKeyCount;
-  using Slots = BatchKeySlots<rowKeyCount>;
+  static constexpr size_t optionalKeyCount = Policy::optionalKeyCount;
+  using Slots = BatchKeySlots<rowKeyCount, optionalKeyCount>;
   using RowKeys = std::array<Key, rowKeyCount>;
+  using RowIndices = std::make_index_sequence<rowKeyCount>;
+  using RowValues = typename Policy::RowValues;
+  using RowDerivatives = typename Policy::RowDerivatives;
   std::optional<Pose3> ecef_T_nav_;
   Epoch<Model> epoch_;
   Policy policy_;
@@ -230,8 +281,11 @@ class MeasurementFactor<Model, std::tuple<States...>,
   }
 
   using SharedKeys = std::array<Key, widths.size()>;
+  using Antenna = Eigen::Matrix<double, Policy::antennaDimension, 1>;
+  using AntennaGradient = Eigen::Matrix<double, 1, Policy::antennaDimension>;
   using ReceiverJacobians =
-      std::tuple<Eigen::Matrix<double, 3, traits<States>::dimension>...>;
+      std::tuple<Eigen::Matrix<double, Policy::antennaDimension,
+                               traits<States>::dimension>...>;
 
   MeasurementFactor() = default;
 
@@ -285,15 +339,19 @@ class MeasurementFactor<Model, std::tuple<States...>,
   }
 #endif
 
-  /// Evaluate the ECEF antenna position or velocity and its state derivatives.
-  virtual Vector3 antennaState(const States&... states,
+  /// Evaluate the ECEF antenna position or velocity, or both in that order,
+  /// and its state derivatives.
+  virtual Antenna antennaState(const States&... states,
                                ReceiverJacobians* H) const = 0;
 
   RowKeys rowKeyArray(size_t row) const {
     RowKeys result{};
     if constexpr (rowKeyCount != 0) {
-      for (size_t j = 0; j < rowKeyCount; ++j)
-        result[j] = this->keys_[Slots::column(widths.size(), row, j)];
+      for (size_t j = 0; j < rowKeyCount; ++j) {
+        result[j] = Slots::has(row, j)
+                        ? this->keys_[Slots::column(widths.size(), row, j)]
+                        : omittedKey;
+      }
     }
     return result;
   }
@@ -401,7 +459,7 @@ class MeasurementFactor<Model, std::tuple<States...>,
         H->clear();
         if (!epoch_.empty()) {
           for (size_t j = 0; j < this->keys_.size(); ++j)
-            H->emplace_back(Matrix::Zero(0, j < widths.size() ? widths[j] : 1));
+            H->emplace_back(Matrix::Zero(0, keyWidth(j)));
         }
       }
       return Vector(0);
@@ -456,6 +514,8 @@ class MeasurementFactor<Model, std::tuple<States...>,
    * | PPP | ionosphere | ionosphere, ambiguity |
    * | Explicit correction | correction | correction, ambiguity |
    *
+   * Optional keys that add() left out are missing here too.
+   *
    * @param i Zero-based epoch index, including the reference at index zero.
    * @throws std::out_of_range if i is outside [0, epoch().size()).
    */
@@ -463,7 +523,11 @@ class MeasurementFactor<Model, std::tuple<States...>,
     if (i >= epoch_.size())
       throw std::out_of_range("GNSS observation index out of range");
     const auto keys = rowKeyArray(i);
-    return KeyVector(keys.begin(), keys.end());
+    size_t used = keys.size();
+    while (used > rowKeyCount - optionalKeyCount &&
+           keys[used - 1] == omittedKey)
+      --used;
+    return KeyVector(keys.begin(), keys.begin() + used);
   }
 
   /// Active estimator, or the requested estimator before the first add().
@@ -489,9 +553,11 @@ class MeasurementFactor<Model, std::tuple<States...>,
     epoch_.printRows([&](size_t i) {
       if (Rows::allowZeroFirst && i == 0) std::cout << " (reference)";
       const auto keys = rowKeyArray(i);
-      for (size_t role = 0; role < keys.size(); ++role)
+      for (size_t role = 0; role < keys.size(); ++role) {
+        if (optionalKeyCount > 0 && keys[role] == omittedKey) continue;
         std::cout << "  " << Policy::rowKeyName(role) << '='
                   << formatter(keys[role]);
+      }
     });
   }
 
@@ -550,18 +616,27 @@ class MeasurementFactor<Model, std::tuple<States...>,
     return std::make_shared<JacobianFactor>(this->keys_, allocateAugmented(0));
   }
 
+  /// Number of columns that belong to a key.
+  int keyWidth(size_t j) const {
+    if (j < widths.size()) return widths[j];
+    if constexpr (!std::is_same_v<RowValues, std::array<double, rowKeyCount>>) {
+      constexpr auto rowWidths = dimensions<RowValues>(RowIndices{});
+      return rowWidths[Slots::role(j - widths.size())];
+    }
+    return 1;
+  }
+
   VerticalBlockMatrix allocateAugmented(Eigen::Index n) const {
     if constexpr (rowKeyCount == 0) {
       return VerticalBlockMatrix(widths, n, true);
     } else {
 #if EIGEN_VERSION_AT_LEAST(3, 4, 0)
       const auto blockWidths = Eigen::VectorXi::NullaryExpr(
-          this->keys_.size(), [](Eigen::Index j) {
-            return j < static_cast<Eigen::Index>(widths.size()) ? widths[j] : 1;
-          });
+          this->keys_.size(), [this](Eigen::Index j) { return keyWidth(j); });
 #else
-      std::vector<int> blockWidths(this->keys_.size(), 1);
-      std::copy(widths.begin(), widths.end(), blockWidths.begin());
+      std::vector<int> blockWidths(this->keys_.size());
+      for (size_t j = 0; j < blockWidths.size(); ++j)
+        blockWidths[j] = keyWidth(j);
 #endif
       VerticalBlockMatrix result(blockWidths, n, true);
       result.matrix().setZero();
@@ -569,22 +644,28 @@ class MeasurementFactor<Model, std::tuple<States...>,
     }
   }
 
-  static size_t columnOffset(size_t keyIndex) {
-    return keyIndex < widths.size()
-               ? columnOffsets[keyIndex]
-               : columnOffsets.back() + keyIndex - widths.size();
-  }
-
   template <class RowMatrix>
-  static void writeBlock(Matrix& matrix, Eigen::Index i, size_t j,
+  static void writeBlock(Matrix& matrix, Eigen::Index i, size_t column,
                          const RowMatrix& row) {
     constexpr int width = std::decay_t<RowMatrix>::ColsAtCompileTime;
-    const size_t column = columnOffset(j);
     if constexpr (width == 1) {
       matrix(i, column) = row(0, 0);
     } else {
       matrix.template block<1, width>(i, column) = row;
     }
+  }
+
+  /// Write the derivatives with respect to the variables of one observation.
+  template <size_t... Role>
+  void writeRow(VerticalBlockMatrix& Ab, Eigen::Index i,
+                const RowDerivatives& derivatives,
+                std::index_sequence<Role...>) const {
+    const auto write = [&](size_t role, const auto& derivative) {
+      if (!Slots::has(i, role)) return;
+      const size_t column = Ab.offset(Slots::column(widths.size(), i, role));
+      writeBlock(Ab.matrix(), i, column, derivative);
+    };
+    (write(Role, std::get<Role>(derivatives)), ...);
   }
 
   VerticalBlockMatrix assemble(const Values& values) const {
@@ -597,18 +678,19 @@ class MeasurementFactor<Model, std::tuple<States...>,
         values,
         [&](const States&... states, const SharedScalars&... sharedScalars) {
           ReceiverJacobians receiver;
-          const Vector3 antenna = antennaState(states..., &receiver);
+          const Antenna antenna = antennaState(states..., &receiver);
           const auto [shared, sharedDerivatives] =
               policy_.sharedValues(sharedScalars...);
           for (Eigen::Index i = 0; i < n; ++i) {
-            Matrix13 gradient;
-            std::array<Matrix1, rowKeyCount> derivatives;
+            AntennaGradient gradient;
+            RowDerivatives derivatives;
             b(i, 0) = -rowResidual(i, antenna, shared, &gradient, &values,
                                    &derivatives);
             size_t j = 0;
             std::apply(
                 [&](const auto&... block) {
-                  (writeBlock(matrix, i, j++, gradient * block), ...);
+                  (writeBlock(matrix, i, columnOffsets[j++], gradient * block),
+                   ...);
                 },
                 receiver);
             auto coefficients = sharedDerivatives;
@@ -616,14 +698,11 @@ class MeasurementFactor<Model, std::tuple<States...>,
               policy_.sharedDerivatives(epoch_.model(i), coefficients);
             }
             for (double coefficient : coefficients) {
-              writeBlock(matrix, i, j++, Matrix1::Constant(coefficient));
+              writeBlock(matrix, i, columnOffsets[j++],
+                         Matrix1::Constant(coefficient));
             }
-            if constexpr (rowKeyCount != 0) {
-              for (size_t role = 0; role < rowKeyCount; ++role) {
-                writeBlock(matrix, i, Slots::column(widths.size(), i, role),
-                           derivatives[role]);
-              }
-            }
+            if constexpr (rowKeyCount != 0)
+              writeRow(Ab, i, derivatives, RowIndices{});
           }
         },
         std::make_index_sequence<widths.size()>{});
@@ -638,18 +717,32 @@ class MeasurementFactor<Model, std::tuple<States...>,
         values.at<std::tuple_element_t<I, Variables>>(this->keys_[I])...);
   }
 
+  /// Read the variables of one observation. Those without a key are zero.
+  template <size_t... Role>
+  RowValues rowValues(size_t index, const Values& values,
+                      std::index_sequence<Role...>) const {
+    RowValues row;
+    const auto read = [&](size_t role, auto* variable) {
+      using T = std::decay_t<decltype(*variable)>;
+      *variable =
+          Slots::has(index, role)
+              ? values.at<T>(
+                    this->keys_[Slots::column(widths.size(), index, role)])
+              : traits<T>::Identity();
+    };
+    (read(Role, &std::get<Role>(row)), ...);
+    return row;
+  }
+
   template <class SharedValue>
-  double rowResidual(
-      size_t index, const Vector3& antenna, const SharedValue& shared,
-      Matrix13* H, const Values* values = nullptr,
-      std::array<Matrix1, rowKeyCount>* derivatives = nullptr) const {
-    std::array<double, rowKeyCount> scalars;
-    if constexpr (rowKeyCount != 0) {
-      for (size_t j = 0; j < rowKeyCount; ++j)
-        scalars[j] = values->at<double>(
-            this->keys_[Slots::column(widths.size(), index, j)]);
-    }
-    return policy_.predict(epoch_.model(index), antenna, shared, scalars, H,
+  double rowResidual(size_t index, const Antenna& antenna,
+                     const SharedValue& shared, AntennaGradient* H,
+                     const Values* values = nullptr,
+                     RowDerivatives* derivatives = nullptr) const {
+    RowValues row;
+    if constexpr (rowKeyCount != 0)
+      row = rowValues(index, *values, RowIndices{});
+    return policy_.predict(epoch_.model(index), antenna, shared, row, H,
                            derivatives) -
            epoch_.measured(index);
   }
@@ -899,7 +992,34 @@ class VelocityMeasurementFactor
   }
 };
 
-/// ECEF antenna velocity from body rotation, velocity and a lever arm.
+/// ECEF antenna position and velocity from a receiver position and velocity.
+template <class Model, class SharedScalars, class Policy,
+          class Rows = IndependentRows>
+class PositionVelocityMeasurementFactor
+    : public MeasurementFactor<Model, std::tuple<Point3, Vector3>,
+                               SharedScalars, Policy, Rows> {
+ protected:
+  using Base = MeasurementFactor<Model, std::tuple<Point3, Vector3>,
+                                 SharedScalars, Policy, Rows>;
+  using Base::Base;
+  using typename Base::ReceiverJacobians;
+
+  Vector6 antennaState(const Point3& position, const Vector3& velocity,
+                       ReceiverJacobians* H) const override {
+    const Pose3 ecef_T_nav = this->ecef_T_nav_.value_or(Pose3());
+    const Matrix3 rotation = ecef_T_nav.rotation().matrix();
+    if (H) {
+      std::get<0>(*H) << rotation, Z_3x3;
+      std::get<1>(*H) << Z_3x3, rotation;
+    }
+    Vector6 antenna;
+    antenna << ecef_T_nav.transformFrom(position), rotation * velocity;
+    return antenna;
+  }
+};
+
+/// ECEF antenna velocity from body rotation, velocity and a lever arm. Policies
+/// with a six-element antenna state receive the antenna position as well.
 template <class Model,
           class SharedScalars = typename EpochPolicy<Model>::SharedScalars,
           class Policy = EpochPolicy<Model>, class Rows = IndependentRows>
@@ -925,8 +1045,31 @@ class PoseVelocityMeasurementFactor
                                 const Policy& policy = {})
       : Base(keys, ecef_T_nav, robust, policy), arm_(arm) {}
 
-  Vector3 antennaState(const Pose3& pose, const Vector3& velocity,
-                       ReceiverJacobians* H) const override {
+  using VelocityJacobians = std::tuple<Matrix36, Matrix3>;
+
+  typename Base::Antenna antennaState(const Pose3& pose,
+                                      const Vector3& velocity,
+                                      ReceiverJacobians* H) const override {
+    if constexpr (Policy::antennaDimension == 3) {
+      return antennaVelocity(pose, velocity, H);
+    } else {
+      const Pose3 ecef_T_nav = this->ecef_T_nav_.value_or(Pose3());
+      Matrix36 Dposition;
+      VelocityJacobians Dvelocity;
+      Vector6 antenna;
+      antenna << ecef_T_nav.transformFrom(arm_(pose, Dposition)),
+          antennaVelocity(pose, velocity, &Dvelocity);
+      if (H) {
+        std::get<0>(*H) << ecef_T_nav.rotation().matrix() * Dposition,
+            std::get<0>(Dvelocity);
+        std::get<1>(*H) << Z_3x3, std::get<1>(Dvelocity);
+      }
+      return antenna;
+    }
+  }
+
+  Vector3 antennaVelocity(const Pose3& pose, const Vector3& velocity,
+                          VelocityJacobians* H) const {
     OptionalJacobian<3, 6> Dpose(H ? &std::get<0>(*H) : nullptr);
     const Vector3 antenna = arm_(pose, velocity, Dpose.cols<3>(0));
     if (H) Dpose->rightCols<3>().setZero();
