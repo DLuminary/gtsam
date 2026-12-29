@@ -16,6 +16,7 @@ For raw observations, choose the observable and the variables you want to estima
 | Code or phase observations from one receiver | [Standalone positioning](#1-standalone-positioning) with `PseudorangeFactor` or `CarrierPhaseFactor` |
 | Also estimate atmospheric delays for precise point positioning (PPP) | [Undifferenced factors](doc/UndifferencedGnssFactors.ipynb) with a shared wet delay and a slant ionosphere key per satellite |
 | Estimate velocity from range rates | [Doppler](#2-velocity-from-doppler) with two clock bias keys, or `SingleDifferenceDopplerFactor` to eliminate clock drift |
+| Estimate position from range rates | [Doppler position factors](#4-signals-of-opportunity) for satellites in low Earth orbit and transmitters on the ground |
 | Combine receivers or estimate satellite corrections | [Differential positioning](#3-differential-positioning) using the choices below |
 
 **Build each batch before using it.** The constructor and all calls to `add()` form one construction step.
@@ -54,6 +55,7 @@ Satellite positions and velocities, fixed base positions, and the nominal receiv
 | Body pose | `PseudorangeFactorArm(x, c, arm)` | `PseudorangeFactorArm(x, c, arm, ecef_T_nav)` |
 | Antenna velocity | `DopplerFactor(v, c0, c1, dt)` | `DopplerFactor(v, c0, c1, dt, ecef_T_nav)` |
 | Body pose and velocity | `DopplerFactorArm(x, v, c0, c1, arm, dt)` | `DopplerFactorArm(x, v, c0, c1, arm, dt, ecef_T_nav)` |
+| Antenna position and velocity | `DopplerPositionFactor(p, v, d)` | `DopplerPositionFactor(p, v, d, ecef_T_nav)` |
 
 An `Arm` factor uses a body pose (`Pose3`) to compute the antenna position $p = t + Rb$ in the receiver state frame.
 Construct `gnss::LeverArm(b)` in C++ or `gtsam.gnss.LeverArm(b)` in Python and MATLAB with the body-frame offset $b$ in meters.
@@ -183,6 +185,32 @@ Every carrier-phase family estimates one ambiguity in cycles per signal or track
 For known-base factors, those ambiguities represent between-receiver differences, and `DoubleDifference` contributes $\lambda_{\mathrm{ref}} N_{\mathrm{ref}} - \lambda_{\mathrm{target}} N_{\mathrm{target}}$ per target row.
 For integer ambiguity resolution and complete multi-epoch graphs, see [AmbiguityGraph](doc/AmbiguityGraph.ipynb), the [RTK and PPP example](../../python/gtsam/examples/gnss/RtkAndPppExample.ipynb), the [multi-epoch ambiguity tracking example](../../python/gtsam/examples/gnss/GnssAmbiguityTrackingExample.ipynb) (comparing all four Table 3 families with temporal links and a cycle slip), and the [GNSS hybrid ambiguity example](../../python/gtsam/examples/gnss/GnssHybridAmbiguityExample.ipynb).
 
+(gnss-signals-of-opportunity)=
+## 4. Signals of opportunity
+
+Communication satellites in low Earth orbit and transmitters on the ground can locate a receiver too.
+Their clocks are unknown, and a satellite orbit that comes from two-line elements (TLE) is wrong by a kilometer or more.
+Every factor below takes a key for the unknown clock of each transmitter. It is a correction in meters that the factor subtracts, or its rate in m/s for Doppler.
+
+| Measurement | Receiver clock estimated | Receiver clock eliminated |
+| --- | --- | --- |
+| Doppler | `DopplerPositionFactor` | `SingleDifferenceDopplerPositionFactor` (FDOA) |
+| Time of arrival | `DifferentialPseudorangeFactor` | `SatelliteDifferencePseudorangeFactor` (TDOA) |
+| Carrier phase | `DifferentialCarrierPhaseFactor` | `SatelliteDifferenceCarrierPhaseFactor` |
+
+Unlike `DopplerFactor`, the Doppler position factors depend on the receiver position, and their keys include the receiver clock drift itself.
+A second optional key per satellite holds six corrections of its orbit.
+The factors for time and phase have no such key, so they need transmitters at known positions.
+
+```python
+satellite = gtsam.gnss.TransmitterRangeRate(position, velocity)
+satellite = satellite.withOrbitCorrections(elapsed)  # Seconds since the start of the pass.
+factor = gtsam.DopplerPositionFactor(position_key, velocity_key, drift_key)
+factor.add(correction_key, pass_key, satellite, -wavelength * doppler, sigma)
+```
+
+See the [guide](doc/DopplerPositionFactors.ipynb) for two-line elements, units and priors, and the [signals of opportunity example](../../python/gtsam/examples/gnss/SignalsOfOpportunityExample.ipynb).
+
 ## Inspecting a batch
 
 ### Active weights and original observations
@@ -243,7 +271,10 @@ An index at or beyond `epoch().size()` raises `std::out_of_range` in C++ or `Ind
 | Undifferenced (PPP) | `[ionosphere]` | `[ionosphere, ambiguity]` |
 | Explicit satellite correction | `[correction]` | `[correction, ambiguity]` |
 
-Doppler always returns an empty vector. When differencing satellites, observation zero is the reference even before any targets arrive.
+A Doppler position factor returns `[]`, `[rate correction]` or `[rate correction, orbit corrections]`, depending on the keys that `add()` received.
+The other Doppler factors always return an empty vector.
+
+When differencing satellites, observation zero is the reference even before any targets arrive.
 Double-difference carrier phase requires a distinct reference ambiguity. The examples use key 2 for the reference and repeat key 3 for two synthetic target observations. The factor has three observations, two residuals and three graph keys including the receiver.
 
 **C++**
