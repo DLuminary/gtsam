@@ -83,6 +83,87 @@ struct EpochPolicy<RangeRate> : EpochPolicyBase<RangeRate> {
   }
 };
 
+/// Subtract an optional correction in m/s for each transmitter, as
+/// CorrectionPolicy does for ranges in meters, and correct rough orbits.
+struct TransmitterPolicy : EpochPolicyBase<TransmitterRangeRate, 2> {
+  static constexpr size_t optionalKeyCount = 2;
+  static constexpr int antennaDimension = 6;
+  using RowValues = std::tuple<double, Vector6>;
+  using RowDerivatives = std::tuple<Matrix1, Matrix16>;
+
+  static constexpr const char* rowKeyName(size_t role) {
+    return role == 0 ? "rate correction" : "orbit corrections";
+  }
+
+  /// Evaluate a range rate with respect to antenna position and velocity.
+  static double predict(const TransmitterRangeRate& model,
+                        const Vector6& antenna, double drift,
+                        const RowValues& row, Matrix16* H,
+                        RowDerivatives* derivatives) {
+    OptionalJacobian<1, 6> D(H);
+    if (derivatives) std::get<0>(*derivatives) = -I_1x1;
+    return model(antenna.head<3>(), antenna.tail<3>(), drift, std::get<1>(row),
+                 D.cols<3>(0), D.cols<3>(3), {},
+                 derivatives ? &std::get<1>(*derivatives) : nullptr) -
+           std::get<0>(row);
+  }
+};
+
+/// Batch of range rates that depend on the antenna position as well as its
+/// velocity. Receiver is the base that computes both from the graph variables.
+template <template <class, class, class, class> class Receiver,
+          class SharedScalars, class Rows = IndependentRows>
+class TransmitterBatch : public Receiver<TransmitterRangeRate, SharedScalars,
+                                         TransmitterPolicy, Rows> {
+ protected:
+  using Base =
+      Receiver<TransmitterRangeRate, SharedScalars, TransmitterPolicy, Rows>;
+  using Base::Base;
+
+ public:
+  /**
+   * Append a range rate from a transmitter with a known state.
+   * @param model Known or predicted state of the transmitter.
+   * @param measured Measured range rate in m/s, -wavelength * Doppler.
+   * @param sigma Standard deviation in m/s.
+   * @throws std::logic_error on a clone.
+   */
+  void add(const TransmitterRangeRate& model, double measured,
+           double sigma = 1.0) {
+    this->addObservation({omittedKey, omittedKey}, model, measured, sigma);
+  }
+
+  /**
+   * Append a range rate from a transmitter with an unknown clock.
+   * @param rateCorrectionKey Correction in m/s (double) that is subtracted from
+   *     the prediction. It is c times the unknown clock drift, or times the
+   *     relative offset of the transmit frequency.
+   */
+  void add(Key rateCorrectionKey, const TransmitterRangeRate& model,
+           double measured, double sigma = 1.0) {
+    this->addObservation({rateCorrectionKey, omittedKey}, model, measured,
+                         sigma);
+  }
+
+  /**
+   * Append a range rate from a satellite with an unknown clock and a rough
+   * orbit.
+   * @param rateCorrectionKey Correction in m/s (double), as above.
+   * @param orbitCorrectionsKey Six corrections in meters (Vector6). Use a new
+   *     key for every pass.
+   * @throws std::invalid_argument unless the model comes from
+   *     withOrbitCorrections().
+   */
+  void add(Key rateCorrectionKey, Key orbitCorrectionsKey,
+           const TransmitterRangeRate& model, double measured,
+           double sigma = 1.0) {
+    if (model.partials.isZero(0.0))
+      throw std::invalid_argument("Call withOrbitCorrections() on the model");
+    this->addObservation({rateCorrectionKey, orbitCorrectionsKey}, model,
+                         measured, sigma);
+  }
+};
+
 }  // namespace gnss
 
 /**
@@ -449,6 +530,275 @@ template <>
 struct traits<SingleDifferenceDopplerFactorArm>
     : public Testable<SingleDifferenceDopplerFactorArm> {};
 
+/**
+ * Position and velocity of a receiver from Doppler shifts (range rates).
+ *
+ * DopplerFactor fixes a nominal receiver position and estimates the velocity,
+ * which suits GNSS. This factor also depends on the position, so the Doppler
+ * shifts of satellites in low Earth orbit or of transmitters on the ground can
+ * locate the receiver. The unknown drift of the receiver clock is a variable
+ * of its own. It matches the drift key of TwoStateClockFactorScalar.
+ *
+ * Each add() can name a correction in m/s for the unknown clock of a
+ * transmitter, and corrections of a rough satellite orbit, which stay the same
+ * during a pass.
+ *
+ * Keys: [position (Point3, m), velocity (Vector3, m/s),
+ *        receiver clock drift (double, s/s)].
+ *
+ * @ingroup gnss
+ */
+class GTSAM_EXPORT DopplerPositionFactor
+    : public gnss::TransmitterBatch<gnss::PositionVelocityMeasurementFactor,
+                                    std::tuple<double>> {
+ public:
+  typedef std::shared_ptr<DopplerPositionFactor> shared_ptr;
+  typedef DopplerPositionFactor This;
+
+  /// Default constructor for serialization only.
+  DopplerPositionFactor() = default;
+
+  /**
+   * Construct an empty batch for receiver states in ECEF.
+   * @param positionKey Receiver position [m].
+   * @param velocityKey Receiver velocity [m/s].
+   * @param clockDriftKey Receiver clock drift [s/s].
+   * @param robust Optional robust estimator.
+   */
+  DopplerPositionFactor(
+      Key positionKey, Key velocityKey, Key clockDriftKey,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({positionKey, velocityKey, clockDriftKey}, robust) {}
+
+  /**
+   * Construct an empty batch for states in a local navigation frame.
+   * @param positionKey Receiver position [m].
+   * @param velocityKey Receiver velocity [m/s].
+   * @param clockDriftKey Receiver clock drift [s/s].
+   * @param ecef_T_nav Fixed navigation-to-ECEF transform.
+   * @param robust Optional robust estimator.
+   */
+  DopplerPositionFactor(
+      Key positionKey, Key velocityKey, Key clockDriftKey,
+      const Pose3& ecef_T_nav,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({positionKey, velocityKey, clockDriftKey}, ecef_T_nav,
+                         robust) {}
+
+  NonlinearFactor::shared_ptr clone() const override {
+    return cloneBatch(*this);
+  }
+
+ private:
+#if GTSAM_ENABLE_BOOST_SERIALIZATION
+  friend class boost::serialization::access;
+  template <class ARCHIVE>
+  void serialize(ARCHIVE& ar, const unsigned int version) {
+    this->serializeBatch(ar, *this, version);
+  }
+#endif
+};
+
+/// traits
+template <>
+struct traits<DopplerPositionFactor> : public Testable<DopplerPositionFactor> {
+};
+
+/**
+ * DopplerPositionFactor for an antenna on a rigid body.
+ *
+ * The lever arm adds the velocity from the rotation of the body.
+ *
+ * Keys: [body pose (Pose3), body velocity (Vector3, m/s),
+ *        receiver clock drift (double, s/s)].
+ *
+ * @ingroup gnss
+ */
+class GTSAM_EXPORT DopplerPositionFactorArm
+    : public gnss::TransmitterBatch<gnss::PoseVelocityMeasurementFactor,
+                                    std::tuple<double>> {
+ public:
+  typedef std::shared_ptr<DopplerPositionFactorArm> shared_ptr;
+  typedef DopplerPositionFactorArm This;
+
+  /// Default constructor for serialization only.
+  DopplerPositionFactorArm() = default;
+
+  /**
+   * Construct an empty batch for body states in ECEF.
+   * @param poseKey Body pose [m].
+   * @param velocityKey Body velocity [m/s].
+   * @param clockDriftKey Receiver clock drift [s/s].
+   * @param arm Body-frame antenna geometry for this epoch.
+   * @param robust Optional robust estimator.
+   */
+  DopplerPositionFactorArm(
+      Key poseKey, Key velocityKey, Key clockDriftKey,
+      const gnss::LeverArm& arm,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({poseKey, velocityKey, clockDriftKey}, robust, arm) {}
+
+  /**
+   * Construct an empty batch for body states in a local navigation frame.
+   * @param poseKey Body pose [m].
+   * @param velocityKey Body velocity [m/s].
+   * @param clockDriftKey Receiver clock drift [s/s].
+   * @param arm Body-frame antenna geometry for this epoch.
+   * @param ecef_T_nav Fixed navigation-to-ECEF transform.
+   * @param robust Optional robust estimator.
+   */
+  DopplerPositionFactorArm(
+      Key poseKey, Key velocityKey, Key clockDriftKey,
+      const gnss::LeverArm& arm, const Pose3& ecef_T_nav,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({poseKey, velocityKey, clockDriftKey}, ecef_T_nav,
+                         robust, arm) {}
+
+  NonlinearFactor::shared_ptr clone() const override {
+    return cloneBatch(*this);
+  }
+
+ private:
+#if GTSAM_ENABLE_BOOST_SERIALIZATION
+  friend class boost::serialization::access;
+  template <class ARCHIVE>
+  void serialize(ARCHIVE& ar, const unsigned int version) {
+    this->serializeBatch(ar, *this, version);
+  }
+#endif
+};
+
+/// traits
+template <>
+struct traits<DopplerPositionFactorArm>
+    : public Testable<DopplerPositionFactorArm> {};
+
+/**
+ * DopplerPositionFactor without the receiver clock drift (FDOA).
+ *
+ * As in SingleDifferenceDopplerFactor, the first transmitter is the reference.
+ * Subtracting each other one from it eliminates the receiver clock drift.
+ *
+ * Keys: [position (Point3, m), velocity (Vector3, m/s)].
+ *
+ * @ingroup gnss
+ */
+class GTSAM_EXPORT SingleDifferenceDopplerPositionFactor
+    : public gnss::TransmitterBatch<gnss::PositionVelocityMeasurementFactor,
+                                    std::tuple<>, gnss::ReferenceDifferences> {
+ public:
+  typedef std::shared_ptr<SingleDifferenceDopplerPositionFactor> shared_ptr;
+  typedef SingleDifferenceDopplerPositionFactor This;
+
+  /// Default constructor for serialization only.
+  SingleDifferenceDopplerPositionFactor() = default;
+
+  /**
+   * Construct an empty batch for receiver states in ECEF.
+   * @param positionKey Receiver position [m].
+   * @param velocityKey Receiver velocity [m/s].
+   * @param robust Optional robust estimator.
+   */
+  SingleDifferenceDopplerPositionFactor(
+      Key positionKey, Key velocityKey,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({positionKey, velocityKey}, robust) {}
+
+  /**
+   * Construct an empty batch for states in a local navigation frame.
+   * @param positionKey Receiver position [m].
+   * @param velocityKey Receiver velocity [m/s].
+   * @param ecef_T_nav Fixed navigation-to-ECEF transform.
+   * @param robust Optional robust estimator.
+   */
+  SingleDifferenceDopplerPositionFactor(
+      Key positionKey, Key velocityKey, const Pose3& ecef_T_nav,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({positionKey, velocityKey}, ecef_T_nav, robust) {}
+
+  NonlinearFactor::shared_ptr clone() const override {
+    return cloneBatch(*this);
+  }
+
+ private:
+#if GTSAM_ENABLE_BOOST_SERIALIZATION
+  friend class boost::serialization::access;
+  template <class ARCHIVE>
+  void serialize(ARCHIVE& ar, const unsigned int version) {
+    this->serializeBatch(ar, *this, version);
+  }
+#endif
+};
+
+/// traits
+template <>
+struct traits<SingleDifferenceDopplerPositionFactor>
+    : public Testable<SingleDifferenceDopplerPositionFactor> {};
+
+/**
+ * SingleDifferenceDopplerPositionFactor for an antenna on a rigid body.
+ *
+ * The lever arm adds the velocity from the rotation of the body.
+ *
+ * Keys: [body pose (Pose3), body velocity (Vector3, m/s)].
+ *
+ * @ingroup gnss
+ */
+class GTSAM_EXPORT SingleDifferenceDopplerPositionFactorArm
+    : public gnss::TransmitterBatch<gnss::PoseVelocityMeasurementFactor,
+                                    std::tuple<>, gnss::ReferenceDifferences> {
+ public:
+  typedef std::shared_ptr<SingleDifferenceDopplerPositionFactorArm> shared_ptr;
+  typedef SingleDifferenceDopplerPositionFactorArm This;
+
+  /// Default constructor for serialization only.
+  SingleDifferenceDopplerPositionFactorArm() = default;
+
+  /**
+   * Construct an empty batch for body states in ECEF.
+   * @param poseKey Body pose [m].
+   * @param velocityKey Body velocity [m/s].
+   * @param arm Body-frame antenna geometry for this epoch.
+   * @param robust Optional robust estimator.
+   */
+  SingleDifferenceDopplerPositionFactorArm(
+      Key poseKey, Key velocityKey, const gnss::LeverArm& arm,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({poseKey, velocityKey}, robust, arm) {}
+
+  /**
+   * Construct an empty batch for body states in a local navigation frame.
+   * @param poseKey Body pose [m].
+   * @param velocityKey Body velocity [m/s].
+   * @param arm Body-frame antenna geometry for this epoch.
+   * @param ecef_T_nav Fixed navigation-to-ECEF transform.
+   * @param robust Optional robust estimator.
+   */
+  SingleDifferenceDopplerPositionFactorArm(
+      Key poseKey, Key velocityKey, const gnss::LeverArm& arm,
+      const Pose3& ecef_T_nav,
+      const noiseModel::mEstimator::Base::shared_ptr& robust = nullptr)
+      : TransmitterBatch({poseKey, velocityKey}, ecef_T_nav, robust, arm) {}
+
+  NonlinearFactor::shared_ptr clone() const override {
+    return cloneBatch(*this);
+  }
+
+ private:
+#if GTSAM_ENABLE_BOOST_SERIALIZATION
+  friend class boost::serialization::access;
+  template <class ARCHIVE>
+  void serialize(ARCHIVE& ar, const unsigned int version) {
+    this->serializeBatch(ar, *this, version);
+  }
+#endif
+};
+
+/// traits
+template <>
+struct traits<SingleDifferenceDopplerPositionFactorArm>
+    : public Testable<SingleDifferenceDopplerPositionFactorArm> {};
+
 }  // namespace gtsam
 
 #if GTSAM_ENABLE_BOOST_SERIALIZATION
@@ -456,4 +806,8 @@ BOOST_CLASS_VERSION(gtsam::DopplerFactor, 5)
 BOOST_CLASS_VERSION(gtsam::DopplerFactorArm, 4)
 BOOST_CLASS_VERSION(gtsam::SingleDifferenceDopplerFactor, 7)
 BOOST_CLASS_VERSION(gtsam::SingleDifferenceDopplerFactorArm, 7)
+BOOST_CLASS_VERSION(gtsam::DopplerPositionFactor, 1)
+BOOST_CLASS_VERSION(gtsam::DopplerPositionFactorArm, 1)
+BOOST_CLASS_VERSION(gtsam::SingleDifferenceDopplerPositionFactor, 1)
+BOOST_CLASS_VERSION(gtsam::SingleDifferenceDopplerPositionFactorArm, 1)
 #endif

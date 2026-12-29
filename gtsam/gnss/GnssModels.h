@@ -22,6 +22,7 @@
 #pragma once
 
 #include <gtsam/base/Matrix.h>
+#include <gtsam/base/MatrixSerialization.h>
 #include <gtsam/base/OptionalJacobian.h>
 #include <gtsam/config.h>
 #include <gtsam/geometry/Point3.h>
@@ -30,6 +31,7 @@
 #include <boost/serialization/nvp.hpp>
 #endif
 
+#include <Eigen/Geometry>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -80,6 +82,65 @@ inline double geometricRange(const Point3& sat, const Point3& rcv,
     (*H_rcv)(0, 2) = -e.z();
   }
   return r + sagnac;
+}
+
+/**
+ * Rate of change of geometricRange() in m/s, per second of reception time.
+ *
+ * The transmitter moves while the signal travels, which divides the rate by one
+ * plus the transmitter's part of the range rate over c. RangeRate leaves this
+ * out. It changes the rate by up to 2.4 mm/s for a GPS satellite and by about
+ * 16 cm/s for a satellite at a height of 550 km. Coincident positions have a
+ * zero rate and zero Jacobians.
+ *
+ * @param[in]  sat Satellite ECEF position at transmission (m).
+ * @param[in]  satVelocity Satellite ECEF velocity at transmission (m/s).
+ * @param[in]  rcv Receiver ECEF position at reception (m).
+ * @param[in]  rcvVelocity Receiver ECEF velocity at reception (m/s).
+ * @param[out] H_sat Optional 1x3 Jacobian w.r.t. sat.
+ * @param[out] H_satVelocity Optional 1x3 Jacobian w.r.t. satVelocity.
+ * @param[out] H_rcv Optional 1x3 Jacobian w.r.t. rcv.
+ * @param[out] H_rcvVelocity Optional 1x3 Jacobian w.r.t. rcvVelocity.
+ */
+inline double geometricRangeRate(const Point3& sat, const Vector3& satVelocity,
+                                 const Point3& rcv, const Vector3& rcvVelocity,
+                                 OptionalJacobian<1, 3> H_sat = {},
+                                 OptionalJacobian<1, 3> H_satVelocity = {},
+                                 OptionalJacobian<1, 3> H_rcv = {},
+                                 OptionalJacobian<1, 3> H_rcvVelocity = {}) {
+  // Range gradients w.r.t. receiver and satellite.
+  Matrix13 Dr;
+  Point3 e;
+  geometricRange(sat, rcv, Dr, &e);
+  const bool coincident = e.isZero(0.0);
+  const double sagnac = coincident ? 0.0 : OMGE / C_LIGHT;
+  const Matrix13 Ds(e.x() + sagnac * rcv.y(), e.y() - sagnac * rcv.x(), e.z());
+
+  const double satelliteRate = Ds.dot(satVelocity);
+  const double scale = 1.0 / (1.0 + satelliteRate / C_LIGHT);
+  const double rate = scale * (satelliteRate + Dr.dot(rcvVelocity));
+  const double satelliteScale = scale * (1.0 - rate / C_LIGHT);
+
+  if (H_satVelocity) *H_satVelocity = satelliteScale * Ds;
+  if (H_rcvVelocity) *H_rcvVelocity = scale * Dr;
+  if (H_sat || H_rcv) {
+    // The line of sight turns with the velocity across it.
+    const Vector3 velocity = satelliteScale * satVelocity - scale * rcvVelocity;
+    Vector3 turning = Vector3::Zero();
+    if (!coincident)
+      turning = (velocity - e * e.dot(velocity)) / (sat - rcv).norm();
+    if (H_sat) {
+      *H_sat = turning.transpose();
+      (*H_sat)(0, 0) += sagnac * scale * rcvVelocity.y();
+      (*H_sat)(0, 1) -= sagnac * scale * rcvVelocity.x();
+    }
+    if (H_rcv) {
+      *H_rcv = -turning.transpose();
+      (*H_rcv)(0, 0) -= sagnac * satelliteScale * satVelocity.y();
+      (*H_rcv)(0, 1) += sagnac * satelliteScale * satVelocity.x();
+    }
+  }
+  return rate;
 }
 
 /// Validate the signal wavelength in meters per cycle.
@@ -430,6 +491,136 @@ struct RangeRate {
   }
 };
 
+/**
+ * Range rate in m/s to a satellite or to a transmitter on the ground.
+ *
+ * Unlike RangeRate, the prediction depends on the receiver position and uses
+ * geometricRangeRate(). It suits satellites in low Earth orbit and transmitters
+ * on the ground, where the Doppler shift varies with the receiver position.
+ * Use withOrbitCorrections() if the orbit of a satellite is only known roughly.
+ *
+ * Products of a clock drift and the range rate are neglected. They reach 7 mm/s
+ * for one part per million at 7 km/s.
+ * @ingroup gnss
+ */
+struct TransmitterRangeRate {
+  Point3 position = Point3::Zero();    ///< ECEF position at transmission (m).
+  Vector3 velocity = Vector3::Zero();  ///< ECEF velocity (m/s).
+  double clockDrift = 0.0;             ///< Known clock drift (s/s).
+
+  /// Derivatives of the ECEF position and velocity w.r.t. the orbit
+  /// corrections. They are zero without withOrbitCorrections().
+  Matrix6 partials = Z_6x6;
+
+  TransmitterRangeRate() = default;
+
+  /**
+   * Fix the state of a transmitter at the time of transmission.
+   *
+   * @param position Position (ECEF, m).
+   * @param velocity Velocity (ECEF, m/s), zero on the ground.
+   * @param clockDrift Known clock drift (s/s).
+   * @throws std::invalid_argument if a value is not finite, as for a satellite
+   *     whose orbit could not be computed.
+   */
+  explicit TransmitterRangeRate(const Point3& position,
+                                const Vector3& velocity = Vector3::Zero(),
+                                double clockDrift = 0.0)
+      : position(position), velocity(velocity), clockDrift(clockDrift) {
+    if (!position.allFinite() || !velocity.allFinite() ||
+        !std::isfinite(clockDrift))
+      throw std::invalid_argument("The transmitter state must be finite");
+  }
+
+  /**
+   * Return this satellite with corrections to its nearly circular orbit, such
+   * as one that was predicted from a two-line element set (TLE).
+   *
+   * The six corrections are in meters and stay the same during a pass, but not
+   * from one pass to the next. While the satellite turns by the angle u around
+   * the Earth, they move it by
+   *
+   * - l - 3/2 a u - 2 e1 sin(u) + 2 e2 cos(u) along the track,
+   * - a + e1 cos(u) + e2 sin(u) away from the Earth, and
+   * - i1 cos(u) + i2 sin(u) across the track, to the left of the velocity.
+   *
+   * Their order is (l, a, e1, e2, i1, i2). They correct the position along the
+   * track, the semi-major axis, the eccentricity (2) and the orbital plane (2).
+   * The motion solves the Clohessy-Wiltshire equations. The corrections enter
+   * linearly, so 10 km along the track cause an error of about 7 m.
+   *
+   * @param elapsed Time in s since u was zero. All observations that share the
+   *     corrections need the same start, such as the first observation.
+   * @throws std::invalid_argument if elapsed is not finite, or if the state is
+   *     not that of a nearly circular orbit, for example because it is in km.
+   */
+  TransmitterRangeRate withOrbitCorrections(double elapsed) const {
+    const Vector3 earth(0.0, 0.0, OMGE);
+    const Vector3 momentum = position.cross(velocity + earth.cross(position));
+    constexpr double gravity = 3.986004418e14;  // Of the Earth (m^3/s^2).
+    // This ratio is one for a circular orbit.
+    const double ratio = momentum.squaredNorm() / (gravity * position.norm());
+    if (!std::isfinite(elapsed) || !(std::abs(ratio - 1.0) < 0.1)) {
+      throw std::invalid_argument(
+          "Orbit corrections need a finite time and a nearly circular orbit");
+    }
+    const double rate = momentum.norm() / position.squaredNorm();
+    const double u = rate * elapsed, c = std::cos(u), s = std::sin(u);
+    Matrix3 axes;  // Directions of the radius, the track and the momentum.
+    axes.col(0) = position.normalized();
+    axes.col(2) = momentum.normalized();
+    axes.col(1) = axes.col(2).cross(axes.col(0));
+
+    // Offsets along these axes, and their derivatives w.r.t. the angle u.
+    const Matrix36 offsets{{0.0, 1.0, c, s, 0.0, 0.0},
+                           {1.0, -1.5 * u, -2.0 * s, 2.0 * c, 0.0, 0.0},
+                           {0.0, 0.0, 0.0, 0.0, c, s}};
+    const Matrix36 derivatives{{0.0, 0.0, -s, c, 0.0, 0.0},
+                               {0.0, -1.5, -2.0 * c, -2.0 * s, 0.0, 0.0},
+                               {0.0, 0.0, 0.0, 0.0, -s, c}};
+    // The axes turn with the orbit, seen from the rotating Earth.
+    const Matrix3 turning = skewSymmetric(rate * axes.col(2) - earth);
+    TransmitterRangeRate result = *this;
+    result.partials << axes * offsets,
+        turning * axes * offsets + rate * axes * derivatives;
+    return result;
+  }
+
+  /**
+   * Predict the range rate in m/s.
+   *
+   * @param receiver Receiver position at reception (ECEF, m).
+   * @param receiverVelocity Receiver velocity (ECEF, m/s).
+   * @param receiverDrift Receiver clock drift (s/s).
+   * @param orbitCorrections Corrections from withOrbitCorrections() (m).
+   */
+  double operator()(const Point3& receiver, const Vector3& receiverVelocity,
+                    double receiverDrift,
+                    const Vector6& orbitCorrections = Vector6::Zero(),
+                    OptionalJacobian<1, 3> Hreceiver = {},
+                    OptionalJacobian<1, 3> HreceiverVelocity = {},
+                    OptionalJacobian<1, 1> HreceiverDrift = {},
+                    OptionalJacobian<1, 6> HorbitCorrections = {}) const {
+    const Vector6 change = partials * orbitCorrections;
+    Matrix16 Hstate;
+    OptionalJacobian<1, 6> D(HorbitCorrections ? &Hstate : nullptr);
+    const double rate = geometricRangeRate(
+        position + change.head<3>(), velocity + change.tail<3>(), receiver,
+        receiverVelocity, D.cols<3>(0), D.cols<3>(3), Hreceiver,
+        HreceiverVelocity);
+    if (HreceiverDrift) (*HreceiverDrift)(0, 0) = C_LIGHT;
+    if (HorbitCorrections) *HorbitCorrections = Hstate * partials;
+    return rate + C_LIGHT * (receiverDrift - clockDrift);
+  }
+
+  bool equals(const TransmitterRangeRate& other, double tol = 1e-9) const {
+    return traits<Point3>::Equals(position, other.position, tol) &&
+           traits<Vector3>::Equals(velocity, other.velocity, tol) &&
+           traits<double>::Equals(clockDrift, other.clockDrift, tol) &&
+           equal_with_abs_tol(partials, other.partials, tol);
+  }
+};
+
 namespace detail {
 
 /// Fixed rover satellite position and cached base-side geometric range.
@@ -641,6 +832,16 @@ void serialize(Archive& ar, RangeRate& model, unsigned int) {
   ar& make_nvp("velocityGradient", model.velocityGradient);
   ar& make_nvp("satelliteRate", model.satelliteRate);
   ar& make_nvp("lineOfSight", model.lineOfSight);
+}
+
+/// Store the transmitter state and the derivatives of its orbit corrections.
+template <class Archive>
+void serialize(Archive& ar, TransmitterRangeRate& model, unsigned int) {
+  using boost::serialization::make_nvp;
+  ar& make_nvp("position", model.position);
+  ar& make_nvp("velocity", model.velocity);
+  ar& make_nvp("clockDrift", model.clockDrift);
+  ar& make_nvp("partials", model.partials);
 }
 
 #endif
